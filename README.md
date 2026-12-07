@@ -83,21 +83,43 @@ I spent over a year testing almost every blocker available on Android — Bulldo
 ---
 
 ### Step 2: Back Up Apps & Cloned Apps
-Granting Enterprise Device Owner requires temporarily removing accounts from your phone for about 60 seconds.
-- Back up **WhatsApp / Telegram** chats to cloud or local storage just to be safe.
-- **Important:** Disable or delete any **Dual / Clone Apps** (OnePlus App Cloner, Xiaomi Dual Apps, Samsung Dual Messenger) and any extra Guest/Work profiles, otherwise Android will reject the Device Owner command. *(Your photos, downloads, and installed apps are not deleted.)*
+Granting Enterprise Device Owner requires temporarily removing all accounts and secondary user profiles from your phone for about 60 seconds.
+
+- **Back up your chats:** Back up **WhatsApp / Telegram** chats (including any cloned WhatsApp accounts) to cloud or local storage before starting.
+- **Delete Dual / Clone Apps & Extra Profiles:** Disable or delete all **Dual / Clone Apps** (OnePlus/ColorOS App Cloner, Xiaomi Dual Apps, Samsung Dual Messenger) and any extra Guest or Work profiles. Otherwise, Android will block the Device Owner command with an *"already several users on the device"* error. *(Your primary photos, downloads, and installed apps are not touched.)*
 
 ---
 
 ### Step 3: Remove Accounts & Enable Brand Developer Options
-1. Go to **Settings -> Passwords & accounts** (or **Users & accounts**) and temporarily remove every Google, WhatsApp, Work, and OEM account.
-2. Enable **Developer Options** (tap Build Number / OS Version 7 times in About Device) and turn ON **USB Debugging**.
+1. Go to **Settings -> Passwords & accounts** (or **Users & accounts**) and temporarily remove every Google, WhatsApp, Work, and OEM account (such as OnePlus, Xiaomi, or Samsung accounts).
+2. Enable **Developer Options** (tap **Build Number / OS Version** 7 times in **About Device**) and turn **ON** **USB Debugging**.
 3. **Brand-Specific Required Toggles (Required for `WRITE_SECURE_SETTINGS`):**
-   - **OnePlus / Oppo / Realme (OxygenOS 16.1+ / ColorOS 16.1 / 17+ / Realme UI 7+):** Scroll to the bottom of Developer Options and turn **ON** **`Disable system optimization`**. *(If hidden on a non-English phone, temporarily switch phone language to English, flip it ON, then switch back.)*
-   - **OnePlus / Oppo / Realme (Older OxygenOS 11–15 / ColorOS 11–15):** Turn **ON** **`Disable permission monitoring`**.
-   - **Xiaomi / POCO / Redmi (HyperOS / MIUI):** Turn **ON** **`Install via USB`** AND **`USB debugging (Security settings)`**. *(If `pm grant` still fails, turn **OFF** **`Turn on system optimization`** / **`Turn on MIUI optimization`** at the bottom of Developer Options.)*
-   - **Vivo / iQOO (Funtouch / OriginOS):** Turn **ON** **`USB debugging`** (and **`USB debugging (Security settings)`** if listed).
+   - **OnePlus / Oppo / Realme (OxygenOS 16.1+ / ColorOS 16.1 / 17+ / Realme UI 7+):** Scroll to the bottom of Developer Options and turn **ON** **Disable system optimization**. *(If hidden on a non-English phone, temporarily switch phone language to English, flip it ON, then switch back.)*
+   - **OnePlus / Oppo / Realme (Older OxygenOS 11–15 / ColorOS 11–15):** Turn **ON** **Disable permission monitoring**.
+   - **Xiaomi / POCO / Redmi (HyperOS / MIUI):** Turn **ON** **Install via USB** AND **USB debugging (Security settings)**. *(If `pm grant` still fails, turn **OFF** **Turn on system optimization** / **Turn on MIUI optimization** at the bottom of Developer Options.)*
+   - **Vivo / iQOO (Funtouch / OriginOS):** Turn **ON** **USB debugging** (and **USB debugging (Security settings)** if listed).
    - **Samsung (One UI):** Go to **Settings -> Security and privacy -> Auto Blocker** and turn it **OFF** temporarily during USB setup.
+
+#### Troubleshooting: "Not allowed to set the device owner" / Hidden Clone App Accounts
+
+Android hides accounts created inside **App Cloner / Dual Apps** from your main **Settings -> Accounts** screen, and some OEMs (especially OnePlus/ColorOS) keep a hidden `User 999` (`MultiApp`) container alive in the background even after you disable cloned apps.
+
+If Device Owner activation fails—or you want to verify your phone is clean before running the installer—plug your phone into your PC (or open Termux) and check your active accounts and users:
+
+```bash
+# 1. Check for any remaining hidden accounts (must return blank)
+adb shell dumpsys account | findstr "Account {"
+# (On Mac/Linux/Termux, use grep instead of findstr: adb shell dumpsys account | grep "Account {")
+
+# 2. Check for hidden Clone App / secondary users (must show ONLY UserInfo{0:...})
+adb shell pm list users
+```
+
+- **If `pm list users` shows `UserInfo{999:MultiApp:...}` (or another extra user ID):** Remove the hidden clone container via ADB *(make sure you already backed up your cloned app chats first, as this wipes data inside cloned apps while keeping your main `User 0` apps safe)*:
+  ```bash
+  adb shell pm remove-user 999
+  ```
+- Re-run `adb shell pm list users` and `adb shell dumpsys account | findstr "Account {"` to confirm only `User 0` remains and zero accounts are listed, then run the LockSight installer.
 
 ---
 
@@ -120,7 +142,7 @@ Download **`LockSight-vX.X.X-ADB-Activator-Only.zip`**, extract it, connect via 
 
 #### Option C: Manual ADB Commands (Mac / Linux / `platform-tools` Users)
 ```bash
-# 1. Install APK with Play Store installer flag (tap Continue/Install on phone if prompted)
+# 1. Install APK with Play Store installer flag (replace vX.X.X with your downloaded version number)
 adb install -i com.android.vending -r LockSight-vX.X.X-arm64-v8a.apk
 
 # 2. Grant Enterprise Device Owner
@@ -131,9 +153,12 @@ adb shell pm grant com.locksight.guard android.permission.WRITE_SECURE_SETTINGS
 
 # 4. Whitelist Background Battery Usage
 adb shell dumpsys deviceidle whitelist +com.locksight.guard
+adb shell cmd appops set com.locksight.guard RUN_IN_BACKGROUND allow
+adb shell cmd appops set com.locksight.guard RUN_ANY_IN_BACKGROUND allow
+adb shell am set-standby-bucket com.locksight.guard active
 ```
 
-Once finished, you can turn **`Disable system optimization`** back **OFF** (the granted permission stays saved!), **unplug your phone, and sign back into all your accounts.**
+Once finished, you can turn **`Brand-Specific Required Toggles In developer Options`** back **ON** or **OFF** (the granted permission stays saved!), **unplug your phone, and sign back into all your accounts.**
 
 #### Option D: No-PC Setup Directly on Android (Using Termux + Wireless Debugging)
 No Windows/Mac/Linux PC? You can complete the full installation directly on your Android 11+ phone over Wi-Fi:
@@ -205,6 +230,9 @@ Always tap the **Safe Pay** Quick Settings tile (or enable it inside LockSight) 
 adb shell dpm remove-active-admin com.locksight.guard/.AdminReceiver
 adb shell pm revoke com.locksight.guard android.permission.WRITE_SECURE_SETTINGS
 adb shell dumpsys deviceidle whitelist -com.locksight.guard
+adb shell cmd appops set com.locksight.guard RUN_IN_BACKGROUND default
+adb shell cmd appops set com.locksight.guard RUN_ANY_IN_BACKGROUND default
+adb shell am set-standby-bucket com.locksight.guard working_set
 ```
 Once revoked, LockSight can be uninstalled normally like any standard app.
 
