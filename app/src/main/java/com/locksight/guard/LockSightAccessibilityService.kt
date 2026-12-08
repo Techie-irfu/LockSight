@@ -75,10 +75,11 @@ class LockSightAccessibilityService : AccessibilityService() {
     // Ultra-low-battery heartbeat: 3.0s normal, 4.5s in Power Saver, 0% when screen OFF or idle!
     private val videoHeartbeatRunnable = object : Runnable {
         override fun run() {
-            var nextDelay = 3000L
+            val diagActive = NsfwAiScanner.isDiagnosticCaptureActive()
+            var nextDelay = if (diagActive) 1000L else 3000L
             try {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                if (pm.isPowerSaveMode) nextDelay = 4500L
+                if (!diagActive && pm.isPowerSaveMode) nextDelay = 4500L
 
                 if (pm.isInteractive && aiScanner != null) {
                     val rootPkg = rootInActiveWindow?.packageName?.toString() ?: ""
@@ -89,8 +90,8 @@ class LockSightAccessibilityService : AccessibilityService() {
                         currentForegroundPkg
                     }
                     val recentlyActive = (System.currentTimeMillis() - lastUserActivityTime) < 12000L
-                    if (shouldScanPackage(activePkg) && (isContinuousMediaApp(activePkg) || recentlyActive)) {
-                        runSilentAiScreenCheck(activePkg, forceImmediate = false)
+                    if (shouldScanPackage(activePkg) && (diagActive || isContinuousMediaApp(activePkg) || recentlyActive)) {
+                        runSilentAiScreenCheck(activePkg, forceImmediate = diagActive)
                     }
                 }
             } catch (_: Exception) {}
@@ -191,14 +192,20 @@ class LockSightAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 3. FAST TYPED KEYWORD INTERCEPTOR
+       // 3. FAST TYPED KEYWORD INTERCEPTOR
         if (evType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+            val rootPkgNow = rootInActiveWindow?.packageName?.toString() ?: ""
+            if (rootPkgNow == packageName) return
             val typedText = event.text?.joinToString(" ")?.lowercase()?.trim() ?: ""
             if (typedText.isNotEmpty() && typedText.length <= 80) {
                 val activeApp = if (isIgnoredSystemOrKeyboardPackage(pkg)) currentForegroundPkg else pkg
                 if (shouldCheckKeywordsInApp(activeApp, rootInActiveWindow)) {
+                    val customKeywords = PolicyController.getCustomBlockedKeywords(this)
+                    val customDomains = PolicyController.getCustomBlockedDomains(this)
                     if (BLOCKED_SEARCH_KEYWORDS.any { typedText.contains(it) } ||
-                        BLOCKED_URL_DOMAINS.any { typedText.contains(it) }
+                        BLOCKED_URL_DOMAINS.any { typedText.contains(it) } ||
+                        customKeywords.any { typedText.contains(it) } ||
+                        customDomains.any { typedText.contains(it) }
                     ) {
                         if (now - lastKeywordBackTime > 900L) {
                             lastKeywordBackTime = now
@@ -220,6 +227,8 @@ class LockSightAccessibilityService : AccessibilityService() {
             lastTreeCheckTime = now
             val root = rootInActiveWindow
             if (root != null) {
+                val rootPkg = root.packageName?.toString() ?: ""
+                if (rootPkg == packageName || isIgnoredSystemOrKeyboardPackage(rootPkg)) return
                 if (pkg == "com.reddit.frontpage") {
                     if (evType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
                         val clickedText = ((event.text?.joinToString(" ") ?: "") + " " + (event.contentDescription ?: "")).lowercase()
@@ -655,9 +664,22 @@ class LockSightAccessibilityService : AccessibilityService() {
         queue.add(root to 0)
         var visited = 0
 
+        val customDomains = PolicyController.getCustomBlockedDomains(this)
+        val customKeywords = PolicyController.getCustomBlockedKeywords(this)
+
         while (queue.isNotEmpty() && visited < 85) {
             val (node, depth) = queue.removeFirst()
             visited++
+
+            // Ignore empty EditText placeholder hints so hint text can NEVER false-trigger!
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText) {
+                if (depth < 10) {
+                    for (i in 0 until node.childCount) {
+                        node.getChild(i)?.let { queue.add(it to (depth + 1)) }
+                    }
+                }
+                continue
+            }
 
             val text = node.text?.toString()?.lowercase()?.trim() ?: ""
             if (text.isNotEmpty() && text.length <= 80) {
@@ -672,10 +694,18 @@ class LockSightAccessibilityService : AccessibilityService() {
                         id.contains("omnibox")
 
                 if (isSearchOrUrlInput) {
-                    if (BLOCKED_URL_DOMAINS.any { text.contains(it) } || text.contains("/xxx")) return true
-                    if (BLOCKED_SEARCH_KEYWORDS.any { text.contains(it) }) return true
+                    if (BLOCKED_URL_DOMAINS.any { text.contains(it) } ||
+                        customDomains.any { text.contains(it) } ||
+                        text.contains("/xxx")
+                    ) return true
+                    if (BLOCKED_SEARCH_KEYWORDS.any { text.contains(it) } ||
+                        customKeywords.any { text.contains(it) }
+                    ) return true
                 } else if (isBrowser && (text.startsWith("http") || text.contains(".to/") || text.contains(".tw/") || text.contains("1337x"))) {
-                    if (BLOCKED_URL_DOMAINS.any { text.contains(it) } || text.contains("/xxx")) return true
+                    if (BLOCKED_URL_DOMAINS.any { text.contains(it) } ||
+                        customDomains.any { text.contains(it) } ||
+                        text.contains("/xxx")
+                    ) return true
                 }
             }
 
@@ -740,7 +770,7 @@ class LockSightAccessibilityService : AccessibilityService() {
                             if (softBitmap != null) {
                                 val prefs = PolicyController.prefs(this@LockSightAccessibilityService)
                                 val level = prefs.getInt("ai_level", 1)
-                                val result = scanner.analyzeScreen(softBitmap, level)
+                                val result = scanner.analyzeScreen(softBitmap, level, currentPkg)
                                 softBitmap.recycle()
 
                                 prefs.edit()

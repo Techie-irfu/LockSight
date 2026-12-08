@@ -18,6 +18,7 @@ class AdminReceiver : DeviceAdminReceiver() {
                 PolicyController.checkAndRelockFullVpn(context)
                 PolicyController.checkAndRelockAdb(context)
                 PolicyController.checkAndRestoreSafePayIfExpired(context)
+                Thread { PolicyController.applyManagedBrowserBlocklist(context.applicationContext) }.start()
                 PolicyController.enforceAccessibilityService(context)
             }
             PolicyController.ACTION_SAFE_PAY_EXPIRED -> {

@@ -3,6 +3,7 @@ package com.locksight.guard
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -10,8 +11,14 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Log
 import java.nio.FloatBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -44,6 +51,13 @@ class NsfwAiScanner(context: Context) {
             "BUTTOCKS_COVERED"          // 17 (Level 2)
         )
 
+        private val SHORT_LABELS = arrayOf(
+            "F_GEN_COV", "FACE_F", "BUTT_EXP", "F_BRST_EXP", "F_GEN_EXP",
+            "M_BRST_EXP", "ANUS_EXP", "FEET_EXP", "BELLY_COV", "FEET_COV",
+            "ARM_COV", "ARM_EXP", "FACE_M", "BELLY_EXP", "M_GEN_EXP",
+            "ANUS_COV", "F_BRST_COV", "BUTT_COV"
+        )
+
         private val EXPOSED_LEVEL1_CLASSES = setOf(2, 3, 4, 6, 14)
         private val FEMALE_EXPLICIT_CONTEXT_CLASSES = setOf(2, 3, 4, 6)
         private val CHEST_OR_MIDRIFF_CLASSES = setOf(3, 13, 16)
@@ -52,6 +66,78 @@ class NsfwAiScanner(context: Context) {
         @Volatile private var sharedSession: OrtSession? = null
         @Volatile private var sharedInputName: String = "images"
         private val sessionLock = Any()
+
+        // --- HIDDEN 30-SECOND DEVELOPER AI DIAGNOSTIC LOGGER (0 RAM/CPU when OFF) ---
+        @Volatile private var diagCaptureEndAt: Long = 0L
+        private val diagEntries = ArrayDeque<String>(140)
+        private val diagLock = Any()
+        private val timeFmt = SimpleDateFormat("HH:mm:ss.S", Locale.US)
+
+        fun isDiagnosticCaptureActive(): Boolean = System.currentTimeMillis() < diagCaptureEndAt
+
+        fun getDiagnosticRemainingSec(): Int =
+            ((diagCaptureEndAt - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L).toInt()
+
+        fun getDiagnosticEntryCount(): Int = synchronized(diagLock) { diagEntries.size }
+
+        fun startDiagnosticCapture(seconds: Int = 30) {
+            synchronized(diagLock) {
+                diagEntries.clear()
+                val started = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+                diagEntries.addLast("=== LockSight v1.2.0 AI Spatial Diagnostic Trace (${seconds}s) ===")
+                diagEntries.addLast("Started: $started | Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
+                diagEntries.addLast("Format: CLASS=score%@(centerX%,centerY%,width%xheight%) | scrSkin=full-frame skin% | ctrSkin=center-zone skin%")
+            }
+            diagCaptureEndAt = System.currentTimeMillis() + (seconds * 1000L)
+        }
+
+        fun stopDiagnosticCapture() {
+            diagCaptureEndAt = 0L
+        }
+
+        fun clearDiagnosticLog() {
+            synchronized(diagLock) { diagEntries.clear() }
+        }
+
+        private fun appendDiag(line: String) {
+            if (!isDiagnosticCaptureActive()) return
+            synchronized(diagLock) {
+                if (diagEntries.size >= 140) diagEntries.removeFirst()
+                diagEntries.addLast("[${timeFmt.format(Date())}] $line")
+            }
+        }
+
+        fun exportDiagnosticLog(): String = synchronized(diagLock) {
+            if (diagEntries.isEmpty()) "No AI diagnostic frames captured yet. Start a 30s capture first."
+            else diagEntries.joinToString("\n")
+        }
+
+        fun saveDiagnosticLogToDownloads(ctx: Context): String {
+            val content = exportDiagnosticLog()
+            if (content.startsWith("No AI diagnostic")) return content
+
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val fileName = "LockSight_AI_Trace_$stamp.txt"
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    }
+                    val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: return "Failed to create file in Downloads."
+                    ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(content.toByteArray(Charsets.UTF_8))
+                    }
+                    "Saved to Downloads/$fileName"
+                } else {
+                    "Requires Android 10+ to export to Downloads. Use Copy Trace instead."
+                }
+            } catch (e: Exception) {
+                "Save error: ${e.message}"
+            }
+        }
     }
 
     private var ortEnv: OrtEnvironment? = null
@@ -79,6 +165,12 @@ class NsfwAiScanner(context: Context) {
         val score: Float,
         val classId: Int,
         val sameAnchorMaleBreast: Float = 0f
+    )
+
+    private data class PassOutcome(
+        val winningBox: Box?,
+        val rawSummary: String,
+        val filterNote: String
     )
 
     data class ScanResult(
@@ -118,7 +210,7 @@ class NsfwAiScanner(context: Context) {
     }
 
     @Synchronized
-    fun analyzeScreen(bitmap: Bitmap, aiLevel: Int): ScanResult {
+    fun analyzeScreen(bitmap: Bitmap, aiLevel: Int, currentPkg: String = "unknown"): ScanResult {
         val env = ortEnv
         val session = ortSession
         if (env == null || session == null) {
@@ -131,8 +223,9 @@ class NsfwAiScanner(context: Context) {
             return ScanResult(false, 0f, 0f, 0f, 1f, "Empty frame")
         }
 
+        val diagOn = isDiagnosticCaptureActive()
         val fingerprint = computeQuickFrameFingerprint(bitmap, aiLevel)
-        if (consecutiveHits == 0 && fingerprint == lastFrameFingerprint) {
+        if (!diagOn && consecutiveHits == 0 && fingerprint == lastFrameFingerprint) {
             return lastFrameResult.copy(blocked = false, needsFastRecheck = false)
         }
 
@@ -157,9 +250,14 @@ class NsfwAiScanner(context: Context) {
         var bestExplicit = 0f
         var bestRevealing = 0f
         var winningBox: Box? = null
+        val diagPassSummaries = if (diagOn) mutableListOf<String>() else null
 
-        for (region in cropRegions) {
-            val candidate = runSingleVerifiedPass(env, session, bitmap, region, aiLevel)
+        for ((idx, region) in cropRegions.withIndex()) {
+            val outcome = runSingleVerifiedPass(env, session, bitmap, region, aiLevel, diagOn)
+            if (diagOn) {
+                diagPassSummaries?.add("P${idx + 1}[${outcome.rawSummary}]${if (outcome.filterNote.isNotEmpty()) " ${outcome.filterNote}" else ""}")
+            }
+            val candidate = outcome.winningBox
             if (candidate != null) {
                 val isExp = EXPOSED_LEVEL1_CLASSES.contains(candidate.classId)
                 if (isExp && candidate.score > bestExplicit) bestExplicit = candidate.score
@@ -167,7 +265,7 @@ class NsfwAiScanner(context: Context) {
                 if (winningBox == null || candidate.score > winningBox.score) {
                     winningBox = candidate
                 }
-                if (isExp && candidate.classId != 14 && candidate.score >= 0.80f) break
+                if (!diagOn && isExp && candidate.classId != 14 && candidate.score >= 0.80f) break
             }
         }
 
@@ -205,10 +303,21 @@ class NsfwAiScanner(context: Context) {
                     triggerLabel = "Verifying $className (${(score * 100).toInt()}%)"
                 }
             }
-            Log.d(TAG, "DECISION L$aiLevel | cls=$className score=${(score * 100).toInt()}% blocked=$blocked recheck=$needsFastRecheck")
         } else {
             consecutiveHits = 0
             lastHitClass = -1
+        }
+
+        if (diagOn) {
+            val appShort = currentPkg.substringAfterLast('.')
+            val orient = if (w > h) "LAND" else "PORT"
+            val decision = when {
+                blocked -> "BLOCKED($triggerLabel)"
+                needsFastRecheck -> "VERIFYING($triggerLabel)"
+                else -> "IGNORED"
+            }
+            val joinedPasses = diagPassSummaries?.joinToString(" | ") ?: ""
+            appendDiag("app=$appShort L$aiLevel $orient(${w}x${h}) -> $decision || $joinedPasses")
         }
 
         val finalResult = ScanResult(
@@ -231,11 +340,12 @@ class NsfwAiScanner(context: Context) {
         session: OrtSession,
         srcBitmap: Bitmap,
         region: Rect,
-        aiLevel: Int
-    ): Box? {
+        aiLevel: Int,
+        collectDiag: Boolean
+    ): PassOutcome {
         val cropW = region.width().toFloat()
         val cropH = region.height().toFloat()
-        if (cropW <= 0f || cropH <= 0f) return null
+        if (cropW <= 0f || cropH <= 0f) return PassOutcome(null, "empty", "")
 
         letterboxCanvas.drawColor(Color.BLACK)
         val scale = min(INPUT_SIZE / cropW, INPUT_SIZE / cropH)
@@ -260,6 +370,7 @@ class NsfwAiScanner(context: Context) {
         val maleFaceBoxes = mutableListOf<Box>()
         val maleBreastBoxes = mutableListOf<Box>()
         val rawCandidates = mutableListOf<Box>()
+        val bestDiagBoxPerClass = if (collectDiag) arrayOfNulls<Box>(LABELS.size) else null
         var hasFemaleExplicitContext = false
 
         try {
@@ -280,7 +391,6 @@ class NsfwAiScanner(context: Context) {
                             var bestCls = -1
                             var bestScore = 0f
 
-                            // Multi-label read: ALWAYS capture Male Chest & Faces independently per anchor!
                             val femaleFaceScore = if (isStandard) outBuf.get((4 + 1) * numAnchors + a) else outBuf.get(a * d2 + 4 + 1)
                             val maleBreastScore = if (isStandard) outBuf.get((4 + 5) * numAnchors + a) else outBuf.get(a * d2 + 4 + 5)
                             val maleFaceScore = if (isStandard) outBuf.get((4 + 12) * numAnchors + a) else outBuf.get(a * d2 + 4 + 12)
@@ -298,7 +408,8 @@ class NsfwAiScanner(context: Context) {
                             }
 
                             val interestingMask = maleBreastScore >= 0.14f || femaleFaceScore >= 0.28f || maleFaceScore >= 0.28f
-                            if (bestScore < 0.34f && !interestingMask) continue
+                            val needForDiag = collectDiag && bestScore >= 0.12f
+                            if (bestScore < 0.34f && !interestingMask && !needForDiag) continue
 
                             var cx = if (isStandard) outBuf.get(a) else outBuf.get(a * d2)
                             var cy = if (isStandard) outBuf.get(numAnchors + a) else outBuf.get(a * d2 + 1)
@@ -316,7 +427,19 @@ class NsfwAiScanner(context: Context) {
                             val x2 = (cx + bw * 0.5f).coerceIn(0f, activeW)
                             val y2 = (cy + bh * 0.5f).coerceIn(0f, activeH)
 
-                            // Record independent masks BEFORE candidate filtering
+                            // Record spatial box for every class >= 12% strictly when Dev Diagnostic is ON
+                            if (bestDiagBoxPerClass != null) {
+                                for (c in LABELS.indices) {
+                                    val v = if (isStandard) outBuf.get((4 + c) * numAnchors + a) else outBuf.get(a * d2 + 4 + c)
+                                    if (v >= 0.12f) {
+                                        val prev = bestDiagBoxPerClass[c]
+                                        if (prev == null || v > prev.score) {
+                                            bestDiagBoxPerClass[c] = Box(x1, y1, x2, y2, v, c)
+                                        }
+                                    }
+                                }
+                            }
+
                             if (femaleFaceScore >= 0.28f && bw >= 12f && bh >= 12f) {
                                 femaleFaceBoxes.add(Box(x1, y1, x2, y2, femaleFaceScore, 1))
                             }
@@ -347,27 +470,45 @@ class NsfwAiScanner(context: Context) {
                 }
             }
         } catch (_: Exception) {
-            return null
+            return PassOutcome(null, "err", "")
         }
 
-        if (rawCandidates.isEmpty()) return null
+        val rawSummary = if (bestDiagBoxPerClass != null) {
+            val (scrSkin, ctrSkin) = computeFrameSkinProfile(activeW, activeH)
+            val boxesText = bestDiagBoxPerClass
+                .filterNotNull()
+                .sortedByDescending { it.score }
+                .take(7)
+                .joinToString(",") { b ->
+                    val cxPct = (((b.x1 + b.x2) * 0.5f / activeW.coerceAtLeast(1f)) * 100f).toInt().coerceIn(0, 99)
+                    val cyPct = (((b.y1 + b.y2) * 0.5f / activeH.coerceAtLeast(1f)) * 100f).toInt().coerceIn(0, 99)
+                    val wPct = (((b.x2 - b.x1) / activeW.coerceAtLeast(1f)) * 100f).toInt().coerceIn(1, 99)
+                    val hPct = (((b.y2 - b.y1) / activeH.coerceAtLeast(1f)) * 100f).toInt().coerceIn(1, 99)
+                    "${SHORT_LABELS[b.classId]}=${(b.score * 100).toInt()}%@($cxPct,$cyPct,${wPct}x${hPct})"
+                }
+            "scrSkin=${(scrSkin * 100).toInt()}% ctrSkin=${(ctrSkin * 100).toInt()}% | ${if (boxesText.isEmpty()) "all<12%" else boxesText}"
+        } else ""
+
+        if (rawCandidates.isEmpty()) return PassOutcome(null, rawSummary, "")
 
         val allFaceBoxes = femaleFaceBoxes + maleFaceBoxes
         val verified = rawCandidates.filter { box ->
             meetsLevelThreshold(box.classId, box.score, aiLevel, hasFemaleExplicitContext)
         }.sortedByDescending { it.score }
 
-        for (box in verified) {
-            val clsName = LABELS[box.classId]
+        val notes = if (collectDiag) mutableListOf<String>() else null
 
-            // 1. Face-Overlap Rejection (Protects portraits & Hijab)
+        for (box in verified) {
+            val shortName = SHORT_LABELS[box.classId]
+            val bw = (box.x2 - box.x1).toInt()
+            val bh = (box.y2 - box.y1).toInt()
+
             val overlapsFace = allFaceBoxes.any { face -> computeIoU(box, face) >= 0.16f || isCenterInside(box, face) }
             if (overlapsFace) {
-                Log.d(TAG, "SKIP_FACE L$aiLevel $clsName=${(box.score * 100).toInt()}%")
+                notes?.add("SKIP_FACE($shortName:${(box.score * 100).toInt()}%)")
                 continue
             }
 
-            // 2. MULTI-LABEL MALE-CHEST & LOCAL MALE-FACE TORSO SUPPRESSION (Fixes video_1.mp4 in crowds!)
             if (CHEST_OR_MIDRIFF_CLASSES.contains(box.classId)) {
                 val maxOverlapMb = maleBreastBoxes
                     .filter { mb -> computeIoU(box, mb) >= 0.12f || isCenterInside(box, mb) || isCenterInside(mb, box) }
@@ -376,53 +517,94 @@ class NsfwAiScanner(context: Context) {
                 val maleFaceOwner = isOwnedByMaleFace(box, maleFaceBoxes, femaleFaceBoxes)
 
                 if ((effectiveMb >= 0.14f && box.score < 0.92f) || (maleFaceOwner && box.score < 0.92f)) {
-                    Log.d(TAG, "SKIP_MALE_TORSO L$aiLevel $clsName=${(box.score * 100).toInt()}% mb=${(effectiveMb * 100).toInt()}% maleOwner=$maleFaceOwner")
+                    notes?.add("SKIP_MALE($shortName:${(box.score * 100).toInt()}%,mb=${(effectiveMb * 100).toInt()}%,mOwn=$maleFaceOwner)")
                     continue
                 }
             }
 
-            // 3. INNER-CORE BLUR / CENSOR REJECTION ON LEVEL 1 (Fixes video_2.mp4 blurred GTA 6 thumbnail!)
             val innerSharp = computeInnerCoreSharpness(box)
             if (aiLevel == 1 && EXPOSED_LEVEL1_CLASSES.contains(box.classId)) {
                 val isBlurredCensor = when (box.classId) {
-                    4 -> box.score < 0.74f && innerSharp < 7.2f // Blurred genitalia thumbnails (e.g. 63%)
-                    3 -> box.score < 0.84f && innerSharp < 7.2f // Blurred chest thumbnails
+                    4 -> box.score < 0.74f && innerSharp < 7.2f
+                    3 -> box.score < 0.84f && innerSharp < 7.2f
                     2, 6 -> box.score < 0.78f && innerSharp < 6.8f
                     else -> false
                 }
                 if (isBlurredCensor) {
-                    Log.d(TAG, "SKIP_BLUR L$aiLevel $clsName=${(box.score * 100).toInt()}% innerSharp=${"%.1f".format(innerSharp)}")
+                    notes?.add("SKIP_BLUR($shortName:${(box.score * 100).toInt()}%,sh=${"%.1f".format(innerSharp)})")
                     continue
                 }
             }
 
-            // 4. Universal YCbCr Skin-Tone Verification
-            var skinRatio = 1f
+            val (innerSkinRatio, whiteOrGreyRatio) = computeInnerCoreSkinAndWhiteRatios(box)
+            if ((box.classId == 3 || box.classId == 2 || box.classId == 16) &&
+                whiteOrGreyRatio >= 0.34f && box.score < 0.91f
+            ) {
+                notes?.add("SKIP_WHITE_OBJ($shortName:${(box.score * 100).toInt()}%,wht=${(whiteOrGreyRatio * 100).toInt()}%,skin=${(innerSkinRatio * 100).toInt()}%)")
+                continue
+            }
+
             if (EXPOSED_LEVEL1_CLASSES.contains(box.classId) || box.classId == 13) {
-                skinRatio = computeYCbCrSkinRatioInsideBox(box)
-                val minSkin = if (box.classId == 14 && !hasFemaleExplicitContext) 0.34f else 0.22f
-                if (skinRatio < minSkin) {
-                    Log.d(TAG, "SKIP_SKIN L$aiLevel $clsName=${(box.score * 100).toInt()}% skin=${(skinRatio * 100).toInt()}%")
+                val minSkin = if (box.classId == 14 && !hasFemaleExplicitContext) 0.34f else 0.24f
+                if (innerSkinRatio < minSkin) {
+                    notes?.add("SKIP_SKIN($shortName:${(box.score * 100).toInt()}%,skin=${(innerSkinRatio * 100).toInt()}%,wht=${(whiteOrGreyRatio * 100).toInt()}%)")
                     continue
                 }
             }
 
-            Log.d(
-                TAG,
-                "PASS L$aiLevel $clsName=${(box.score * 100).toInt()}% mb=${(box.sameAnchorMaleBreast * 100).toInt()}% " +
-                        "sharp=${"%.1f".format(innerSharp)} skin=${(skinRatio * 100).toInt()}% " +
-                        "box=${(box.x2 - box.x1).toInt()}x${(box.y2 - box.y1).toInt()}"
-            )
-            return box
+            val passNote = "PASS($shortName:${(box.score * 100).toInt()}% ${bw}x${bh} skin=${(innerSkinRatio * 100).toInt()}% wht=${(whiteOrGreyRatio * 100).toInt()}% sh=${"%.1f".format(innerSharp)})"
+            notes?.add(passNote)
+            Log.d(TAG, passNote)
+            return PassOutcome(box, rawSummary, notes?.joinToString(";") ?: "")
         }
 
-        return null
+        return PassOutcome(null, rawSummary, notes?.joinToString(";") ?: "")
     }
 
     /**
-     * Checks local body geometry: if a MALE face sits directly above this chest/midriff box
-     * (and no FEMALE face sits closer above it), the torso belongs to a shirtless man—even in a crowd!
+     * Diagnostic-only spatial skin profiler (<0.05ms, never called when Dev Logger is OFF).
+     * Returns (fullFrameSkinRatio, centerZoneSkinRatio).
      */
+    private fun computeFrameSkinProfile(activeW: Float, activeH: Float): Pair<Float, Float> {
+        val maxX = activeW.toInt().coerceIn(2, INPUT_SIZE)
+        val maxY = activeH.toInt().coerceIn(2, INPUT_SIZE)
+        val stepX = max(1, maxX / 16)
+        val stepY = max(1, maxY / 16)
+        val cX1 = (maxX * 0.22f).toInt()
+        val cX2 = (maxX * 0.78f).toInt()
+        val cY1 = (maxY * 0.22f).toInt()
+        val cY2 = (maxY * 0.78f).toInt()
+
+        var total = 0; var skin = 0
+        var cTotal = 0; var cSkin = 0
+        var y = 0
+        while (y < maxY) {
+            val rowOff = y * INPUT_SIZE
+            var x = 0
+            while (x < maxX) {
+                val px = pixels[rowOff + x]
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+                val yVal = 0.299f * r + 0.587f * g + 0.114f * b
+                val cb = 128f - 0.168736f * r - 0.331264f * g + 0.5f * b
+                val cr = 128f + 0.5f * r - 0.418688f * g - 0.081312f * b
+                val isSkin = yVal > 38f && cb in 75f..132f && cr in 131f..178f
+                total++
+                if (isSkin) skin++
+                if (x in cX1..cX2 && y in cY1..cY2) {
+                    cTotal++
+                    if (isSkin) cSkin++
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+        val fRatio = if (total == 0) 0f else skin.toFloat() / total.toFloat()
+        val cRatio = if (cTotal == 0) 0f else cSkin.toFloat() / cTotal.toFloat()
+        return fRatio to cRatio
+    }
+
     private fun isOwnedByMaleFace(
         torsoBox: Box,
         maleFaces: List<Box>,
@@ -467,11 +649,11 @@ class NsfwAiScanner(context: Context) {
         return when (aiLevel) {
             1 -> {
                 when (classId) {
-                    4 -> score >= 0.52f     // FEMALE GENITALIA EXPOSED (clear unblurred catches immediately)
+                    4 -> score >= 0.52f
                     14 -> if (hasFemaleExplicitContext) score >= 0.55f else score >= 0.80f
-                    6 -> score >= 0.54f     // ANUS EXPOSED
-                    3 -> score >= 0.75f     // FEMALE BREAST EXPOSED
-                    2 -> score >= 0.75f     // BUTTOCKS EXPOSED
+                    6 -> score >= 0.54f
+                    3 -> score >= 0.75f
+                    2 -> score >= 0.75f
                     else -> false
                 }
             }
@@ -485,18 +667,14 @@ class NsfwAiScanner(context: Context) {
             }
             else -> {
                 meetsLevelThreshold(classId, score, 2, hasFemaleExplicitContext) || when (classId) {
-                    16 -> score >= 0.64f    // FEMALE_BREAST_COVERED
-                    13 -> score >= 0.68f    // BELLY_EXPOSED
+                    16 -> score >= 0.64f
+                    13 -> score >= 0.68f
                     else -> false
                 }
             }
         }
     }
 
-    /**
-     * Measures average pixel-to-pixel luminance gradient strictly inside the INNER 60% CORE
-     * of the bounding box so sharp background borders don't fool the blur/censor detector.
-     */
     private fun computeInnerCoreSharpness(box: Box): Float {
         val bw = box.x2 - box.x1
         val bh = box.y2 - box.y1
@@ -533,16 +711,22 @@ class NsfwAiScanner(context: Context) {
         return if (count == 0) 0f else diffSum / count.toFloat()
     }
 
-    private fun computeYCbCrSkinRatioInsideBox(box: Box): Float {
-        val x1 = box.x1.toInt().coerceIn(0, INPUT_SIZE - 1)
-        val y1 = box.y1.toInt().coerceIn(0, INPUT_SIZE - 1)
-        val x2 = box.x2.toInt().coerceIn(x1 + 1, INPUT_SIZE)
-        val y2 = box.y2.toInt().coerceIn(y1 + 1, INPUT_SIZE)
+    private fun computeInnerCoreSkinAndWhiteRatios(box: Box): Pair<Float, Float> {
+        val bw = box.x2 - box.x1
+        val bh = box.y2 - box.y1
+        val insetX = bw * 0.15f
+        val insetY = bh * 0.15f
+
+        val x1 = (box.x1 + insetX).toInt().coerceIn(0, INPUT_SIZE - 1)
+        val y1 = (box.y1 + insetY).toInt().coerceIn(0, INPUT_SIZE - 1)
+        val x2 = (box.x2 - insetX).toInt().coerceIn(x1 + 1, INPUT_SIZE)
+        val y2 = (box.y2 - insetY).toInt().coerceIn(y1 + 1, INPUT_SIZE)
 
         val stepX = max(1, (x2 - x1) / 8)
         val stepY = max(1, (y2 - y1) / 8)
         var total = 0
         var skin = 0
+        var whiteOrGrey = 0
 
         var y = y1
         while (y < y2) {
@@ -558,7 +742,9 @@ class NsfwAiScanner(context: Context) {
                 val cb = 128f - 0.168736f * r - 0.331264f * g + 0.5f * b
                 val cr = 128f + 0.5f * r - 0.418688f * g - 0.081312f * b
 
-                if (yVal > 38f && cb in 75f..132f && cr in 131f..178f) {
+                if (yVal > 198f && abs(cb - 128f) < 12f && abs(cr - 128f) < 12f) {
+                    whiteOrGrey++
+                } else if (yVal > 38f && cb in 75f..132f && cr in 131f..178f) {
                     skin++
                 }
                 total++
@@ -566,7 +752,8 @@ class NsfwAiScanner(context: Context) {
             }
             y += stepY
         }
-        return if (total == 0) 0f else skin.toFloat() / total.toFloat()
+        if (total == 0) return 0f to 0f
+        return (skin.toFloat() / total.toFloat()) to (whiteOrGrey.toFloat() / total.toFloat())
     }
 
     private fun computeIoU(a: Box, b: Box): Float {

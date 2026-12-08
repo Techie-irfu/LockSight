@@ -67,21 +67,61 @@ class MainActivity : AppCompatActivity() {
     private var zenAudioThread: Thread? = null
     private var safePaySubtitleView: TextView? = null
     private val safePayTickerHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var aboutVersionTapCount = 0
+    private var devDiagUnlocked = false
+
+    private var devDiagSubtitleView: TextView? = null
+    private var devDiagToggleBtn: Button? = null
+    private var devDiagCopyBtn: Button? = null
+    private var devDiagSaveBtn: Button? = null
+
+    private val devDiagTickerRunnable = object : Runnable {
+        override fun run() {
+            if (currentTab != "ABOUT" || !devDiagUnlocked) return
+            val isCapturing = NsfwAiScanner.isDiagnosticCaptureActive()
+            val remSec = NsfwAiScanner.getDiagnosticRemainingSec()
+            val count = NsfwAiScanner.getDiagnosticEntryCount()
+
+            if (isCapturing) {
+                devDiagSubtitleView?.text = "RECORDING LIVE (${remSec}s left • $count frames)"
+                devDiagToggleBtn?.text = "Stop Capture Early (${remSec}s left)"
+                devDiagCopyBtn?.text = "Copy AI Trace to Clipboard ($count lines)"
+                devDiagCopyBtn?.isEnabled = count > 0
+                devDiagSaveBtn?.isEnabled = count > 0
+                safePayTickerHandler.postDelayed(this, 1000L)
+            } else {
+                renderScreen()
+            }
+        }
+    }
+
     private val safePayTickerRunnable = object : Runnable {
         override fun run() {
             val prefs = PolicyController.prefs(this@MainActivity)
-            if (prefs.getBoolean("safe_payment_mode_active", false)) {
+            val isActive = prefs.getBoolean("safe_payment_mode_active", false)
+            val cooldownRem = PolicyController.getSafePayCooldownRemainingSec(this@MainActivity)
+
+            if (isActive) {
                 val until = prefs.getLong("safe_pay_until", 0L)
                 val remSec = ((until - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
                 if (remSec > 0L) {
-                    val m = remSec / 60
-                    val s = remSec % 60
-                    safePaySubtitleView?.text = String.format("ACTIVE (%02d:%02d left • Browsers Open on NextDNS)", m, s)
+                    safePaySubtitleView?.text = String.format(
+                        java.util.Locale.US,
+                        "ACTIVE (%02d:%02d left • Browsers Protected by NextDNS + URLBlocklist)",
+                        remSec / 60, remSec % 60
+                    )
                     safePayTickerHandler.postDelayed(this, 1000L)
                 } else {
                     PolicyController.checkAndRestoreSafePayIfExpired(this@MainActivity)
-                    safePaySubtitleView?.text = "3-Min Timer Ended • Tap Exit or Enable Accessibility"
+                    safePaySubtitleView?.text = "5-Min Timer Ended • Tap Exit or Enable Accessibility"
                 }
+            } else if (cooldownRem > 0L) {
+                safePaySubtitleView?.text = String.format(
+                    java.util.Locale.US,
+                    "COOLDOWN (%02d:%02d left before next Safe Pay session)",
+                    cooldownRem / 60, cooldownRem % 60
+                )
+                safePayTickerHandler.postDelayed(this, 1000L)
             }
         }
     }
@@ -212,6 +252,7 @@ class MainActivity : AppCompatActivity() {
             val p = PolicyController.prefs(this@MainActivity)
             val now = System.currentTimeMillis()
             val hasRunningCountdown = p.getLong("gplinks_bypass_until", 0L) > now ||
+                    p.getLong("multi_user_ready_at", 0L) > now ||
                     p.getLong("ai_cooldown_ready_at", 0L) > now ||
                     p.getLong("full_vpn_ready_at", 0L) > now ||
                     p.getLong("full_vpn_active_until", 0L) > now ||
@@ -343,6 +384,7 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         liveTickerHandler.removeCallbacks(liveTickerRunnable)
         safePayTickerHandler.removeCallbacks(safePayTickerRunnable)
+        safePayTickerHandler.removeCallbacks(devDiagTickerRunnable)
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -357,6 +399,7 @@ class MainActivity : AppCompatActivity() {
         rootLayout.removeAllViews()
         renderTopLogoAndNavBar()
 
+        safePayTickerHandler.removeCallbacks(devDiagTickerRunnable)
         when (currentTab) {
             "SHIELD" -> renderShieldDashboard()
             "ZEN" -> renderZenAndStreakScreen()
@@ -614,7 +657,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(makeMenuOption(
             "02",
             "Features",
-            "Quick Settings tiles, 6-layer shield & daily playbook",
+            "Quick Settings tiles, 8-layer shield & daily playbook",
             "#0EA5E9"
         ) {
             currentTab = "FEATURES"
@@ -807,6 +850,8 @@ class MainActivity : AppCompatActivity() {
             addView(makeStatusRow("Device Owner Core", if (isOwner) "ACTIVE" else "PENDING ADB", isOwner))
             addView(makeStatusRow("Accessibility Guard", if (isAccOn) "ACTIVE" else "OFF (See Setup Checklist)", isAccOn))
             addView(makeStatusRow("Private DNS Menu", if (isDnsLocked) "GRAYED OUT & LOCKED" else "OPEN", isDnsLocked))
+            val isVpnLockedNow = PolicyController.isVpnLocked(this@MainActivity)
+            addView(makeStatusRow("VPN Bypass Lock", if (isVpnLockedNow) "LOCKED" else "UNLOCKED", isVpnLockedNow))
             addView(makeStatusRow("ADB & Developer Options", if (isAdbLocked) "LOCKED" else "UNLOCKED", isAdbLocked))
             addView(makeStatusRow("DNS Rotation Mode", slotText, true))
             addView(makeStatusRow("Active Endpoint", PolicyController.getCurrentLiveDnsEndpoint(this@MainActivity), true))
@@ -1070,28 +1115,43 @@ class MainActivity : AppCompatActivity() {
             })
         })
 
-// --- CARD 3B: SAFE PAYMENT MODE (LIVE COUNTDOWN TIMER!) ---
+// --- CARD 3B: SAFE PAYMENT MODE (5-MIN WINDOW • 2 USES/20M -> 5-MIN COOLDOWN) ---
         rootLayout.addView(makeCard().apply {
             val payMode = prefs.getBoolean("safe_payment_mode_active", false)
             val safePayUntil = prefs.getLong("safe_pay_until", 0L)
             val remSec = ((safePayUntil - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+            val cooldownRem = PolicyController.getSafePayCooldownRemainingSec(this@MainActivity)
+
             val liveSub = when {
-                payMode && remSec > 0L -> String.format("ACTIVE (%02d:%02d left • Browsers Open on NextDNS)", remSec / 60, remSec % 60)
-                payMode -> "3-Min Timer Ended • Tap Exit or Enable Accessibility"
-                else -> "Seamless checkout for strict payment & banking apps"
+                payMode && remSec > 0L -> String.format(
+                    java.util.Locale.US,
+                    "ACTIVE (%02d:%02d left • NextDNS + URLBlocklist Active)",
+                    remSec / 60, remSec % 60
+                )
+                payMode -> "5-Min Timer Ended • Tap Exit or Enable Accessibility"
+                cooldownRem > 0L -> String.format(
+                    java.util.Locale.US,
+                    "COOLDOWN (%02d:%02d left before next Safe Pay session)",
+                    cooldownRem / 60, cooldownRem % 60
+                )
+                else -> "Seamless 5-min checkout for strict UPI & banking apps"
             }
 
             val header = makeCardHeader("💳", "#10B981", "Safe Payment Mode (UPI & Banking)", liveSub)
-            // Capture the subtitle TextView so the 1-second ticker updates it smoothly without scrolling jumps!
             safePaySubtitleView = ((header.getChildAt(1) as? LinearLayout)?.getChildAt(1) as? TextView)
             addView(header)
-            if (payMode && remSec > 0L) {
+            if ((payMode && remSec > 0L) || cooldownRem > 0L) {
                 safePayTickerHandler.removeCallbacks(safePayTickerRunnable)
                 safePayTickerHandler.postDelayed(safePayTickerRunnable, 1000L)
             }
-            addView(makeBody("Temporarily pauses Accessibility for 3 minutes whenever a UPI or banking app flags Accessibility Services. Browsers and shopping apps stay open on locked NextDNS so checkouts never fail, while offline media and social apps stay locked until protection restores."))
 
-            addView(makeButton("Enter Safe Payment Mode (3-Min Auto-Restore)", "#10B981", !payMode) {
+            addView(makeBody("Pauses Accessibility for 5 minutes so UPI/banking apps complete payments cleanly. Browsers stay open on locked NextDNS + Enterprise URLBlocklist while media/social apps pause. Allows 2 sessions per 20 minutes, followed by a 5-minute cooldown."))
+
+            addView(makeButton(
+                if (cooldownRem > 0L) "Safe Pay Cooling Down..." else "Enter Safe Payment Mode (5-Min Auto-Restore)",
+                "#10B981",
+                !payMode && cooldownRem == 0L
+            ) {
                 toast(PolicyController.setSafePaymentMode(this@MainActivity, true))
                 renderScreen()
             })
@@ -1104,6 +1164,79 @@ class MainActivity : AppCompatActivity() {
                     toast(res)
                     renderScreen()
                 }
+            })
+        })
+
+        // --- CARD 3C: CUSTOM DOMAIN & KEYWORD SHIELD (BROWSER POLICY + ACCESSIBILITY GUARD) ---
+        rootLayout.addView(makeCard().apply {
+            val builtInRules = PolicyController.getBuiltInManagedBlockRuleCount()
+            val customDomainsCount = PolicyController.getCustomBlockedDomains(this@MainActivity).size
+            val customKeywordsCount = PolicyController.getCustomBlockedKeywords(this@MainActivity).size
+            val appliedBrowsers = prefs.getInt("managed_browsers_applied_count", 0)
+            val isOwnerNow = PolicyController.isDeviceOwner(this@MainActivity)
+
+            addView(makeCardHeader(
+                "🌐",
+                "#1E3A8A",
+                "Domain & Keyword Shield",
+                if (isOwnerNow) "Built-in: $builtInRules • Custom: ${customDomainsCount + customKeywordsCount} • $appliedBrowsers browser(s) synced"
+                else "Built-in: $builtInRules • Custom: ${customDomainsCount + customKeywordsCount} (Accessibility Active)"
+            ))
+            addView(makeBody("Enter a rotated domain (e.g. example-site.com) to block it across Accessibility AND Chrome/Edge/Brave (even during Safe Pay), or enter a search keyword to block it across browsers and social apps:"))
+
+            // Live visual counters row
+            val counterRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) }
+            }
+            fun makeStatPill(label: String, count: Int, hex: String) = TextView(this@MainActivity).apply {
+                text = "$label: $count"
+                textSize = 11.5f
+                gravity = Gravity.CENTER
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor(hex))
+                background = roundedBg("#0B0F19", 10f)
+                setPadding(dp(8), dp(7), dp(8), dp(7))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    rightMargin = dp(6)
+                }
+            }
+            counterRow.addView(makeStatPill("Built-In", builtInRules, "#38BDF8"))
+            counterRow.addView(makeStatPill("Domains", customDomainsCount, "#10B981"))
+            counterRow.addView(makeStatPill("Keywords", customKeywordsCount, "#A855F7"))
+            addView(counterRow)
+
+            val ruleInput = EditText(this@MainActivity).apply {
+                hint = "Enter domain (site.com) or keyword to block..."
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.parseColor("#64748B"))
+                background = roundedBg("#0B0F19", 10f)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setSingleLine(true)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+            }
+            addView(ruleInput)
+
+            addView(makeButton("Add to Blocklist & Sync Shield", "#0284C7", true) {
+                val input = ruleInput.text.toString()
+                if (input.isBlank()) {
+                    if (isOwnerNow) {
+                        val count = PolicyController.applyManagedBrowserBlocklist(this@MainActivity)
+                        toast("Synced $builtInRules built-in + $customDomainsCount custom domain(s) across $count browser(s)!")
+                    } else {
+                        toast("Enter a domain or keyword to add to your personal blocklist.")
+                    }
+                } else {
+                    toast(PolicyController.addCustomDomainOrKeyword(this@MainActivity, input))
+                    ruleInput.setText("")
+                }
+                renderScreen()
             })
         })
 
@@ -1170,15 +1303,35 @@ class MainActivity : AppCompatActivity() {
                 else -> "Locked (Daylight Timer: 7 AM – 6 PM)"
             }
             addView(makeCardHeader("🛡️", "#0EA5E9", "Full System VPN Access", subTitle))
-            addView(makeBody("For genuine work requiring a full VPN alongside browsers. Requires a 12h or 24h countdown, sends a notification when ready, and only activates during Daylight (7:00 AM – 6:00 PM) for 60 minutes."))
+            addView(makeBody("For genuine work requiring a full VPN alongside browsers. Requires a 6h or 12h countdown, sends a notification when ready, and only activates during Daylight (7:00 AM – 6:00 PM) for 60 minutes."))
 
-            addView(makeButton("Start 12-Hour Full VPN Countdown", "#0284C7", !isCurrentlyUnlocked && readyAt <= now) {
-                PolicyController.startFullVpnCountdown(this@MainActivity, 12) { renderScreen() }
-                toast("12-Hour Full VPN countdown started. You will be notified when ready.")
+            val vpnRunning = readyAt > now
+            val vpnHours = prefs.getInt("full_vpn_countdown_hours", 6)
+            addView(makeButton(
+                if (vpnRunning && vpnHours == 6) "Cancel 6-Hour Full VPN Countdown" else "Start 6-Hour Full VPN Countdown",
+                if (vpnRunning && vpnHours == 6) "#EF4444" else "#0284C7",
+                !isCurrentlyUnlocked && (!vpnRunning || vpnHours == 6)
+            ) {
+                if (vpnRunning && vpnHours == 6) {
+                    toast(PolicyController.cancelFullVpnCountdown(this@MainActivity))
+                } else {
+                    PolicyController.startFullVpnCountdown(this@MainActivity, 6) { renderScreen() }
+                    toast("6-Hour Full VPN countdown started.")
+                }
+                renderScreen()
             })
-            addView(makeButton("Start 24-Hour Full VPN Countdown", "#0369A1", !isCurrentlyUnlocked && readyAt <= now) {
-                PolicyController.startFullVpnCountdown(this@MainActivity, 24) { renderScreen() }
-                toast("24-Hour Full VPN countdown started.")
+            addView(makeButton(
+                if (vpnRunning && vpnHours == 12) "Cancel 12-Hour Full VPN Countdown" else "Start 12-Hour Full VPN Countdown",
+                if (vpnRunning && vpnHours == 12) "#EF4444" else "#0369A1",
+                !isCurrentlyUnlocked && (!vpnRunning || vpnHours == 12)
+            ) {
+                if (vpnRunning && vpnHours == 12) {
+                    toast(PolicyController.cancelFullVpnCountdown(this@MainActivity))
+                } else {
+                    PolicyController.startFullVpnCountdown(this@MainActivity, 12) { renderScreen() }
+                    toast("12-Hour Full VPN countdown started.")
+                }
+                renderScreen()
             })
             addView(makeButton("Activate 1-Hour Full VPN Window (7 AM – 6 PM)", "#10B981", isReadyToActivate) {
                 toast(PolicyController.activateFullVpnWindow(this@MainActivity, 60) { renderScreen() })
@@ -1214,17 +1367,34 @@ class MainActivity : AppCompatActivity() {
                 renderScreen()
             })
             if (isMultiLocked) {
-                if (readyAt > now) {
-                    addView(makeButton("Cancel 12-Hour Unlock Countdown", "#EF4444", true) {
+                val multiRunning = readyAt > now
+                val multiHours = prefs.getInt("multi_user_countdown_hours", 6)
+                addView(makeButton(
+                    if (multiRunning && multiHours == 6) "Cancel 6-Hour Unlock Countdown" else "Start 6-Hour Unlock Countdown",
+                    if (multiRunning && multiHours == 6) "#EF4444" else "#334155",
+                    !multiRunning || multiHours == 6
+                ) {
+                    if (multiRunning && multiHours == 6) {
                         toast(PolicyController.cancelMultiUserCountdown(this@MainActivity))
-                        renderScreen()
-                    })
-                } else {
-                    addView(makeButton("Start 12-Hour Unlock Countdown", "#334155", true) {
+                    } else {
+                        PolicyController.startMultiUserUnlockCountdown(this@MainActivity, 6) { renderScreen() }
+                        toast("6-Hour Multi-User unlock countdown started.")
+                    }
+                    renderScreen()
+                })
+                addView(makeButton(
+                    if (multiRunning && multiHours == 12) "Cancel 12-Hour Unlock Countdown" else "Start 12-Hour Unlock Countdown",
+                    if (multiRunning && multiHours == 12) "#EF4444" else "#1E293B",
+                    !multiRunning || multiHours == 12
+                ) {
+                    if (multiRunning && multiHours == 12) {
+                        toast(PolicyController.cancelMultiUserCountdown(this@MainActivity))
+                    } else {
                         PolicyController.startMultiUserUnlockCountdown(this@MainActivity, 12) { renderScreen() }
                         toast("12-Hour Multi-User unlock countdown started.")
-                    })
-                }
+                    }
+                    renderScreen()
+                })
                 if (isReady) {
                     addView(makeButton("Unlock Multi-User & System Cloner (7 AM – 6 PM)", "#10B981", true) {
                         toast(PolicyController.unlockMultiUserNow(this@MainActivity))
@@ -1250,7 +1420,7 @@ class MainActivity : AppCompatActivity() {
                 else -> "UNLOCKED (Tap Red Button Below to Lock ADB)"
             }
             addView(makeCardHeader("💻", "#F59E0B", "ADB & Developer Options (Separate Lock)", statusLabel))
-            addView(makeBody("Controlled independently from NextDNS Setup. Lock this LAST after verifying your DNS and Accessibility Guard. Once locked, unlocking requires a 12h or 24h countdown during Daylight (7:00 AM – 6:00 PM)."))
+            addView(makeBody("Controlled independently from NextDNS Setup. Lock this LAST after verifying your DNS and Accessibility Guard. Once locked, unlocking requires a 6h or 12h countdown during Daylight (7:00 AM – 6:00 PM)."))
 
             addView(makeButton(
                 if (isAdbLocked && !isCurrentlyUnlocked) "✓ ADB & Developer Options Locked" else "Lock ADB & Developer Options Now",
@@ -1260,13 +1430,33 @@ class MainActivity : AppCompatActivity() {
                 toast(PolicyController.lockAdbImmediately(this@MainActivity))
                 renderScreen()
             })
-            addView(makeButton("Start 12-Hour ADB Countdown", "#F59E0B", isAdbLocked && !isCurrentlyUnlocked && readyAt <= now) {
-                PolicyController.startAdbCountdown(this@MainActivity, 12) { renderScreen() }
-                toast("12-Hour ADB countdown started. You will receive a notification when complete.")
+            val adbRunning = readyAt > now
+            val adbHours = prefs.getInt("adb_countdown_hours", 6)
+            addView(makeButton(
+                if (adbRunning && adbHours == 6) "Cancel 6-Hour ADB Countdown" else "Start 6-Hour ADB Countdown",
+                if (adbRunning && adbHours == 6) "#EF4444" else "#F59E0B",
+                isAdbLocked && !isCurrentlyUnlocked && (!adbRunning || adbHours == 6)
+            ) {
+                if (adbRunning && adbHours == 6) {
+                    toast(PolicyController.cancelAdbCountdown(this@MainActivity))
+                } else {
+                    PolicyController.startAdbCountdown(this@MainActivity, 6) { renderScreen() }
+                    toast("6-Hour ADB countdown started.")
+                }
+                renderScreen()
             })
-            addView(makeButton("Start 24-Hour ADB Countdown", "#D97706", isAdbLocked && !isCurrentlyUnlocked && readyAt <= now) {
-                PolicyController.startAdbCountdown(this@MainActivity, 24) { renderScreen() }
-                toast("24-Hour ADB countdown started.")
+            addView(makeButton(
+                if (adbRunning && adbHours == 12) "Cancel 12-Hour ADB Countdown" else "Start 12-Hour ADB Countdown",
+                if (adbRunning && adbHours == 12) "#EF4444" else "#D97706",
+                isAdbLocked && !isCurrentlyUnlocked && (!adbRunning || adbHours == 12)
+            ) {
+                if (adbRunning && adbHours == 12) {
+                    toast(PolicyController.cancelAdbCountdown(this@MainActivity))
+                } else {
+                    PolicyController.startAdbCountdown(this@MainActivity, 12) { renderScreen() }
+                    toast("12-Hour ADB countdown started.")
+                }
+                renderScreen()
             })
             addView(makeButton("Activate 1-Hour ADB Window (7 AM – 6 PM Only)", "#10B981", isReadyToActivate) {
                 toast(PolicyController.activateAdbWindow1Hour(this@MainActivity) { renderScreen() })
@@ -1985,7 +2175,8 @@ class MainActivity : AppCompatActivity() {
         val currentFaith = prefs.getString("tradition_filter", "Universal") ?: "Universal"
         val effectiveFaith = if (currentFaith == "Hidden") "Universal" else currentFaith
 
-        val todayKey = "muhasabah_${Calendar.getInstance().get(Calendar.DAY_OF_YEAR)}"
+        val calNow = Calendar.getInstance()
+        val todayKey = "muhasabah_${calNow.get(Calendar.YEAR)}_${calNow.get(Calendar.DAY_OF_YEAR)}"
         val completedSet = (prefs.getStringSet(todayKey, emptySet()) ?: emptySet()).toMutableSet()
 
         val habits = when (effectiveFaith) {
@@ -2167,12 +2358,40 @@ class MainActivity : AppCompatActivity() {
         // --- SECTION 1: QUICK SETTINGS TILES (3 ONE-TAP CONTROLS) ---
         rootLayout.addView(makeSectionLabel("Quick Settings Tiles (3 One-Tap Controls)"))
         rootLayout.addView(makeCard().apply {
-            addView(makeCardHeader(
-                "🎛️",
-                "#2563EB",
-                "Control LockSight From Your Notification Shade",
-                "Pull down Quick Settings -> Tap Edit (Pencil) -> Drag tiles up"
-            ))
+            // OCD-aligned header matching exact 36dp badge + 12dp margin of every tile row below
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.TOP
+                setPadding(0, dp(4), 0, dp(10))
+                addView(TextView(this@MainActivity).apply {
+                    text = "🎛️"
+                    textSize = 15f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    background = roundedBg("#2563EB", 12f)
+                    layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                        rightMargin = dp(12)
+                        topMargin = dp(2)
+                    }
+                })
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Control LockSight From Your Notification Shade"
+                        textSize = 15.5f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                    })
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Pull down Quick Settings -> Tap Edit (Pencil) -> Drag tiles up"
+                        textSize = 12f
+                        setTextColor(Color.parseColor("#94A3B8"))
+                        setPadding(0, dp(2), 0, 0)
+                    })
+                })
+            })
+            addView(makeDivider())
             addView(makeFeatureRow(
                 "⏱️", "#0284C7",
                 "Ad-Wall 15m (Stopwatch Icon)",
@@ -2188,12 +2407,12 @@ class MainActivity : AppCompatActivity() {
             addView(makeFeatureRow(
                 "💳", "#10B981",
                 "Safe Pay (Card Icon)",
-                "One-tap 3-minute checkout mode for strict UPI & banking apps. Keeps browsers and shopping apps open on NextDNS while pausing offline media apps, then restores Accessibility automatically."
+                "One-tap 5-minute checkout mode for strict UPI & banking apps. Keeps browsers and shopping apps open on NextDNS + Enterprise URLBlocklist while pausing offline media apps, then auto-restores Accessibility (5-min cooldown after 2 uses in 20m)."
             ))
         })
 
-        // --- SECTION 2: 6-LAYER ENTERPRISE SHIELD ---
-        rootLayout.addView(makeSectionLabel("What LockSight Solves (7-Layer Precision)"))
+        // --- SECTION 2: 8-LAYER ENTERPRISE SHIELD ---
+        rootLayout.addView(makeSectionLabel("What LockSight Solves (8-Layer Precision)"))
         rootLayout.addView(makeCard().apply {
             addView(makeFeatureRow(
                 "🔒", "#38BDF8",
@@ -2210,31 +2429,37 @@ class MainActivity : AppCompatActivity() {
             addView(makeFeatureRow(
                 "👁️", "#8B5CF6",
                 "3. Aegis Neural Core (100% Offline ONNX AI)",
-                "Powered by 16 KB-aligned NudeNet v3 (320n.onnx) with 0.02ms static-frame skipping (0% idle CPU), face-overlap filtering, and 3 sensitivity levels across all apps."
+                "Powered by 16 KB-aligned NudeNet v3 (320n.onnx) with 0.02ms static-frame skipping (0% idle CPU), male-torso & face-overlap filtering, and 3 sensitivity levels across all apps."
             ))
             addView(makeDivider())
             addView(makeFeatureRow(
                 "🔍", "#0EA5E9",
                 "4. Universal Browser & Social Keyword Guard",
-                "Intercepts explicit search queries and mixed-content torrent domains across all current and future browsers/social apps while exempting AI chats, Notes, and WhatsApp."
+                "Intercepts explicit search queries and mixed-content domains across browsers and social apps while exempting AI chats, Notes, and WhatsApp."
+            ))
+            addView(makeDivider())
+            addView(makeFeatureRow(
+                "🌐", "#1E3A8A",
+                "5. Domain & Keyword Shield (100+ Rules)",
+                "Blocks custom domains and keywords across browsers and social apps via Accessibility auto-back and Device Owner policies—even during Safe Payment Mode."
             ))
             addView(makeDivider())
             addView(makeFeatureRow(
                 "🎬", "#A855F7",
-                "5. Sealed Creative VPN & Daylight ADB Vault",
-                "Unlocks VPN strictly for verified editors (CapCut, VN, Lightroom, Canva) while suspending browsers, and locks USB/Wireless ADB behind a 12h/24h Daylight-only (7 AM – 6 PM) timer."
+                "6. Sealed Creative VPN & Daylight ADB Vault",
+                "Unlocks VPN strictly for verified editors (CapCut, VN, Lightroom, Canva) while suspending browsers, and locks USB/Wireless ADB & Full VPN behind a 6h/12h Daylight-only (7 AM – 6 PM) timer."
             ))
             addView(makeDivider())
             addView(makeFeatureRow(
                 "👥", "#EC4899",
-                "6. Multi-User & System Cloner Vault (Optional)",
-                "Blocks secondary OS spaces (Multiple Users, Guest Mode, System Cloner, Work Profiles & Android Private Space) behind a 12-hour Daylight unlock timer while keeping Dual WhatsApp and File Private Safe usable."
+                "7. Multi-User & System Cloner Vault (Optional)",
+                "Blocks secondary OS spaces (Multiple Users, Guest Mode, System Cloner, Work Profiles & Android Private Space) behind a 6h/12h Daylight unlock timer while keeping Dual WhatsApp and File Private Safe usable."
             ))
             addView(makeDivider())
             addView(makeFeatureRow(
                 "🧘", "#F59E0B",
-                "7. Zen Sanctuary & Multi-Faith Discipline",
-                "Fullscreen urge-lockout sanctuary with melodic soundscapes, box breathing, a focus mini-game, clean-streak tracking, and personalized daily reflections."
+                "8. Zen Sanctuary & Multi-Faith Discipline",
+                "Fullscreen urge-lockout sanctuary with built-in offline nature soundscapes (birds, rain, ocean, wind), box breathing, 2 focus arcade games, clean-streak tracking, and personalized daily reflections."
             ))
         })
 
@@ -2243,7 +2468,7 @@ class MainActivity : AppCompatActivity() {
         rootLayout.addView(makeCard().apply {
             addView(makeAboutRow(
                 "Making UPI or Bank Payments",
-                "If a payment app flags Accessibility, pull down Quick Settings and tap 'Safe Pay'. Complete your payment (even inside a browser checkout) — protection restores cleanly in 3 minutes."
+                "If a payment app flags Accessibility, pull down Quick Settings and tap 'Safe Pay'. Complete your payment (even inside a browser checkout) — protection restores cleanly in 5 minutes."
             ))
             addView(makeDivider())
             addView(makeAboutRow(
@@ -2258,7 +2483,7 @@ class MainActivity : AppCompatActivity() {
             addView(makeDivider())
             addView(makeAboutRow(
                 "When an Intense Urge Hits",
-                "Swipe to 'Zen & Streak', choose 5m or 15m, and enter Zen Sanctuary Mode. Let the 8-minute dopamine wave pass with guided breathing and the focus game."
+                "Swipe to 'Zen & Streak', choose 5m or 15m, and enter Zen Sanctuary Mode. Let the 8-minute dopamine wave pass with guided breathing and the focus arcade."
             ))
         })
     }
@@ -2467,14 +2692,25 @@ class MainActivity : AppCompatActivity() {
         val deviceName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
         val androidVer = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
         val appVersionName = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.1.0"
-        } catch (_: Exception) { "1.1.0" }
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.2.0"
+        } catch (_: Exception) { "1.2.0" }
 
         rootLayout.addView(makeSectionLabel("Basic info"))
         rootLayout.addView(makeCard().apply {
             addView(makeAboutRow("App name", "LockSight"))
             addView(makeDivider())
-            addView(makeAboutRow("App version", "v$appVersionName"))
+            val versionRow = makeAboutRow("App version", "v$appVersionName").apply {
+                setOnClickListener {
+                    aboutVersionTapCount++
+                    if (aboutVersionTapCount >= 7) {
+                        devDiagUnlocked = !devDiagUnlocked
+                        aboutVersionTapCount = 0
+                        toast(if (devDiagUnlocked) "Developer AI Diagnostic Mode UNLOCKED" else "Developer AI Diagnostic Mode hidden")
+                        renderScreen()
+                    }
+                }
+            }
+            addView(versionRow)
             addView(makeDivider())
             addView(makeAboutRow("Developer & Architect", "Mohammed Irfan (Techie-irfu)"))
             addView(makeDivider())
@@ -2532,7 +2768,7 @@ class MainActivity : AppCompatActivity() {
             addView(makeDivider())
             addView(makeActionRow("ℹ️", "Copy System & Diagnostic Info") {
                 val clip = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val info = "LockSight v\$appVersionName | Architect: Mohammed Irfan (Techie-irfu) | Device: $deviceName | OS: $androidVer | SoC: $socName | RAM: $totalRamGb"
+                val info = "LockSight v$appVersionName | Architect: Mohammed Irfan (Techie-irfu) | Device: $deviceName | OS: $androidVer | SoC: $socName | RAM: $totalRamGb"
                 clip.setPrimaryClip(ClipData.newPlainText("LockSight Info", info))
                 toast("Device & LockSight info copied to clipboard!")
             })
@@ -2553,13 +2789,90 @@ class MainActivity : AppCompatActivity() {
                     .show()
             })
         })
+
+        // --- HIDDEN DEVELOPER AI DIAGNOSTIC LOGGER (UNLOCKED BY 7 TAPS ON APP VERSION) ---
+        if (devDiagUnlocked) {
+            val isCapturing = NsfwAiScanner.isDiagnosticCaptureActive()
+            val remSec = NsfwAiScanner.getDiagnosticRemainingSec()
+            val count = NsfwAiScanner.getDiagnosticEntryCount()
+
+            rootLayout.addView(makeCard().apply {
+                val header = makeCardHeader(
+                    "🧪",
+                    "#A855F7",
+                    "Dev AI Diagnostic Logger (Hidden)",
+                    if (isCapturing) "RECORDING LIVE (${remSec}s left • $count frames)"
+                    else "Captured frames in buffer: $count (Auto-stops after 30s)"
+                )
+                devDiagSubtitleView = ((header.getChildAt(1) as? LinearLayout)?.getChildAt(1) as? TextView)
+                addView(header)
+                addView(makeBody("Logs all 18 raw NudeNet classes (>=12%) with spatial coordinates (cx,cy,wxh), screen/center skin ratios, white-object ratio, sharpness, and decisions. Tap Start, switch to your test screen for up to 30s, then Copy or Save."))
+
+                val toggleBtn = makeButton(
+                    if (isCapturing) "Stop Capture Early (${remSec}s left)" else "Start 30-Second Live AI Capture",
+                    if (isCapturing) "#EF4444" else "#A855F7",
+                    true
+                ) {
+                    if (NsfwAiScanner.isDiagnosticCaptureActive()) {
+                        NsfwAiScanner.stopDiagnosticCapture()
+                        safePayTickerHandler.removeCallbacks(devDiagTickerRunnable)
+                        toast("AI Capture stopped (${NsfwAiScanner.getDiagnosticEntryCount()} lines saved).")
+                    } else {
+                        NsfwAiScanner.startDiagnosticCapture(30)
+                        toast("30-second AI Capture STARTED! Switch to your test video now.")
+                    }
+                    renderScreen()
+                }
+                devDiagToggleBtn = toggleBtn
+                addView(toggleBtn)
+
+                val copyBtn = makeButton("Copy AI Trace to Clipboard ($count lines)", "#2563EB", count > 0) {
+                    val clip = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clip.setPrimaryClip(ClipData.newPlainText("LockSight_AI_Trace", NsfwAiScanner.exportDiagnosticLog()))
+                    toast("Copied $count diagnostic lines to clipboard!")
+                }
+                devDiagCopyBtn = copyBtn
+                addView(copyBtn)
+
+                val saveBtn = makeButton("Save AI Trace .txt to Downloads", "#10B981", count > 0) {
+                    toast(NsfwAiScanner.saveDiagnosticLogToDownloads(this@MainActivity))
+                }
+                devDiagSaveBtn = saveBtn
+                addView(saveBtn)
+
+                addView(makeButton("Clear Buffer & Hide Dev Mode", "#334155", true) {
+                    NsfwAiScanner.stopDiagnosticCapture()
+                    safePayTickerHandler.removeCallbacks(devDiagTickerRunnable)
+                    NsfwAiScanner.clearDiagnosticLog()
+                    devDiagUnlocked = false
+                    toast("Diagnostic buffer cleared & hidden.")
+                    renderScreen()
+                })
+            })
+
+            if (isCapturing) {
+                safePayTickerHandler.removeCallbacks(devDiagTickerRunnable)
+                safePayTickerHandler.postDelayed(devDiagTickerRunnable, 1000L)
+            }
+        }
+    }
+
+    private fun cleanMarkdownForDialog(raw: String): String {
+        return raw
+            .replace(Regex("(?m)^#{1,6}\\s*"), "")
+            .replace(Regex("(?m)^>\\s*"), "")
+            .replace("**", "")
+            .replace("`", "")
+            .replace(Regex("(?m)^---+$"), "────────────────────────")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
     }
 
     private fun checkForGithubUpdates() {
         toast("Checking GitHub for updates...")
         Thread {
             try {
-                val installedVer = packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.0"
+                val installedVer = packageManager.getPackageInfo(packageName, 0).versionName ?: "1.2.0"
                 val conn = (URL("https://api.github.com/repos/Techie-irfu/LockSight/releases/latest")
                     .openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
@@ -2579,8 +2892,9 @@ class MainActivity : AppCompatActivity() {
 
                 val json = JSONObject(body)
                 val latestTag = json.optString("tag_name", "").trim()
-                val releaseNotes = json.optString("body", "Bug fixes and improvements.").take(350)
+                val releaseNotes = json.optString("body", "Bug fixes and improvements.")
                 val htmlUrl = json.optString("html_url", "https://github.com/Techie-irfu/LockSight/releases/latest")
+                val displayLatest = if (latestTag.startsWith("v", ignoreCase = true)) latestTag else "v$latestTag"
 
                 // Prefer direct arm64 APK download URL if attached to the GitHub Release
                 var downloadUrl = htmlUrl
@@ -2599,10 +2913,30 @@ class MainActivity : AppCompatActivity() {
                 val isNewer = isVersionNewer(latestTag, installedVer)
                 runOnUiThread {
                     if (isNewer) {
-                        AlertDialog.Builder(this)
-                            .setTitle("Update Available: $latestTag")
-                            .setMessage("Installed: v$installedVer\nLatest: $latestTag\n\n$releaseNotes")
-                            .setPositiveButton("Download APK") { _, _ -> openUrl(downloadUrl) }
+                        val cleanedNotes = cleanMarkdownForDialog(releaseNotes)
+                        val dialogText = "Installed: v$installedVer\nLatest: $displayLatest\n\n" +
+                                "💡 Tip: For best Paytm/GPay compatibility, update using LockSight-Updater-Windows.zip via USB (adb install -i com.android.vending) instead of installing the raw APK directly.\n\n" +
+                                "What's New:\n$cleanedNotes"
+
+                        val scrollWrap = ScrollView(this@MainActivity).apply {
+                            setPadding(dp(20), dp(12), dp(20), dp(8))
+                            addView(TextView(this@MainActivity).apply {
+                                text = dialogText
+                                textSize = 13.5f
+                                setTextColor(Color.parseColor("#E2E8F0"))
+                                setLineSpacing(dp(2).toFloat(), 1.15f)
+                            })
+                        }
+
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("Update Available: $displayLatest")
+                            .setView(scrollWrap)
+                            .setPositiveButton("Open Release Page") { _, _ ->
+                                openUrl(htmlUrl)
+                            }
+                            .setNeutralButton("Direct APK") { _, _ ->
+                                openUrl(downloadUrl)
+                            }
                             .setNegativeButton("Later", null)
                             .show()
                     } else {
@@ -2905,5 +3239,14 @@ class MainActivity : AppCompatActivity() {
         setOnClickListener { if (enabled) onClick() }
     }
 
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    private var activeToast: Toast? = null
+
+    private fun toast(msg: String) {
+        try {
+            activeToast?.cancel()
+            val dur = if (msg.length > 65) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+            activeToast = Toast.makeText(this, msg, dur)
+            activeToast?.show()
+        } catch (_: Exception) {}
+    }
 }
