@@ -13,11 +13,11 @@ A free, open-source Android content shield built for people who are tired of byp
 ## Screenshots
 
 <p align="center">
-  <img src="screenshots/shield.jpg" width="19%" alt="Shield Dashboard" />
-  <img src="screenshots/zen.jpg" width="19%" alt="Zen & Streak" />
-  <img src="screenshots/reminders.jpg" width="19%" alt="Daily Reminders" />
-  <img src="screenshots/features.jpg" width="19%" alt="Features & Tiles" />
-  <img src="screenshots/faith.jpg" width="19%" alt="Faith Personalization" />
+  <img src="screenshots/shield.jpg?v=2" width="19%" alt="Shield Dashboard" />
+  <img src="screenshots/zen.jpg?v=2" width="19%" alt="Zen & Streak" />
+  <img src="screenshots/reminders.jpg?v=2" width="19%" alt="Daily Reminders" />
+  <img src="screenshots/features.jpg?v=2" width="19%" alt="Features & Tiles" />
+  <img src="screenshots/faith.jpg?v=2" width="19%" alt="Faith Personalization" />
 </p>
 
 ---
@@ -47,8 +47,8 @@ I spent over a year testing almost every blocker available on Android — Bulldo
 | **ISP Domain Throttling** | Requires third-party VPN | Built-in **Local DPI Packet Fragmentation** + Quick Settings tile |
 | **Video Editors Needing a VPN (CapCut)** | Leaving VPN open exposes browsers | **Creative Apps VPN Mode** unlocks editors while suspending browsers & Play Store installs |
 | **Offline Videos, Telegram & Browsers** | DNS cannot see local files or encrypted apps | **Aegis Neural Core** — offline 16 KB-aligned NudeNet v3 (`320n.onnx`) with 0.02ms static-frame skipping |
-| **Strict UPI & Banking Apps** | Breaks payments or forces uninstall | **Safe Payment Mode** (3-min auto-restore) + Quick Settings tile + Play-Store ADB installer |
-| **Local Wireless ADB (`LADB`/`Termux`)** | Anyone can remove admin on-device | Separate **ADB Lock** behind a **12h/24h Daylight-only (7 AM – 6 PM)** timer |
+| **Strict UPI & Banking Apps** | Breaks payments or forces uninstall | **Safe Payment Mode** (5-min auto-restore + 5-min anti-abuse cooldown) + **Domain & Keyword Shield** |
+| **Local Wireless ADB (`LADB`/`Termux`)** | Anyone can remove admin on-device | Separate **ADB Lock** behind a **6h/12h Daylight-only (7 AM – 6 PM)** timer |
 
 ---
 
@@ -57,6 +57,7 @@ I spent over a year testing almost every blocker available on Android — Bulldo
 - **3 One-Tap Quick Settings Tiles:** Control **Ad-Wall 15m**, **DPI Splitter**, and **Safe Pay** directly from your notification shade without opening the app.
 - **Aegis Neural Core (3 Sensitivity Levels):** 100% offline anatomical vision guard running on Microsoft ONNX Runtime (`320n.onnx`). Includes face-overlap rejection, zero-CPU idle sleep, and separate exclusion lists for **Games/Emulators** and **Banking/KYC/Document apps**.
 - **Universal Search & Mixed-Domain Guard:** Blocks explicit searches and mixed-content torrent sites across browsers and social apps while exempting AI chats (Gemini, ChatGPT, Claude), Notes, and WhatsApp.
+- **Unified Domain & Keyword Shield (102+ Built-In Rules):** Uses Enterprise Device Owner policies to block mixed-content adult hosts, explicit `/xxx` paths, and adult search queries natively inside Chrome, Edge, and Brave—even while Accessibility is paused during Safe Payment Mode—and lets you permanently add rotated domains and search keywords inside LockSight without needing your burned NextDNS account.
 - **Zen Sanctuary Mode & Clean Streak:** Full-screen urge lockout with melodic wind chimes/ocean swells, 4-4-4 box breathing, and an interactive focus game.
 - **Multi-Faith Personalization:** Tailor daily reflections and accountability checklists to **Islamic**, **Hindu**, **Christian**, **Universal (Neuroscience/Stoicism)**, or **Minimal** mode.
 - **Zero-Backend In-App Updater:** Checks GitHub Releases directly from `Menu -> About`.
@@ -69,16 +70,19 @@ I spent over a year testing almost every blocker available on Android — Bulldo
 > **Requirements:** Android 11.0 (API 30) or higher, and a Windows/Mac/Linux PC with USB cable for the one-time 2-minute Device Owner activation.
 
 ### Step 1: Set Up NextDNS (Before Sealing)
-1. Create a free account at [nextdns.io](https://nextdns.io).
+1. Create an account at [nextdns.io](https://nextdns.io).
    - **For a strict solo lockout (Recommended):** Sign up with a disposable email (such as `temp-mail.org`).
-2. Configure your **Main Profile**:
-   - **Security:** Turn ON Threat Intelligence, AI-Driven Threat Detection, Dynamic DNS, and CSAM. *(Keep Newly Registered Domains OFF if you visit rotating domains.)* Under TLDs, block `.xxx`, `.porn`, `.sex`, `.adult`, `.sexy`.
+   - **Query Limit Options (Single Pro vs. Free Dual Mode):** NextDNS Free includes **300,000 queries/month**.
+     - *If you can afford NextDNS Pro ($1.99/mo or $19.90/yr):* Upgrade on **1 account** for unlimited queries—no rotation needed. **Auto-Renewal Cancel Trick:** If you plan to burn your NextDNS login credentials after setup, **cancel auto-renewal right after paying** (in NextDNS Billing or your card/PayPal/UPI Autopay settings) *before* burning the account. Your paid month or year stays 100% active without silently auto-charging you later!
+     - *If you want 100% Free:* Use LockSight's **Dual Mode** with **2 free NextDNS accounts** (LockSight rotates automatically every 15 days for **600,000 free queries/month**).
+2. Configure your **Main Profile** *(tuned strictly for adult-content blocking so normal websites, blogs, and streaming sites never get false-blocked after you burn your login)*:
+   - **Parental Control (Mandatory):** Add **Pornography**, turn **Force SafeSearch** ON, turn **Block Bypass Methods** ON, and keep **YouTube Restricted Mode** OFF (so YouTube comments keep working).
+   - **Security:** Turn **Block CSAM** ON and under **Block TLDs** add `.xxx`, `.porn`, `.sex`, `.adult`, `.sexy`. **Keep `AI-Driven Threat Detection`, `Newly Registered Domains`, `Dynamic DNS`, and `Threat Intelligence Feeds` OFF** unless you explicitly want stricter security filtering—they frequently false-block normal/streaming sites even when allowlisted.
    - **Privacy:** Keep **NextDNS Ads & Trackers Blocklist** ON and turn **Allow Affiliate & Tracking Links** ON (prevents broken shopping links).
-   - **Parental Control:** Add **Pornography**, turn **SafeSearch** ON, turn **Block Bypass Methods** ON, and keep **YouTube Restricted Mode** OFF (so YouTube comments keep working).
    - **Settings:** Turn **Anonymized EDNS Client Subnet** ON and **Cache Boost** ON (lowest gaming ping + cuts monthly query usage nearly in half).
 3. **Create Your Ad-Bypass Profile:** Scroll to the bottom of NextDNS **Settings**, click **Duplicate**, and remove *only* the Ad-Blocker list on the duplicate profile (keep Pornography & Bypass blocking 100% ON). Copy both 6-character profile IDs.
-4. *(Optional — 600,000 Free Queries/Month)*: Repeat Steps 1–3 with a second free NextDNS account for **Account 2**. LockSight automatically rotates between Account 1 (Days 1–15) and Account 2 (Days 16–30).
-5. **Burn the Account Credentials:** Once you have written down your profile IDs, change your NextDNS account password to random gibberish, log out, and close the temporary email tab so you cannot weaken your filter later.
+4. *(Optional — Free Dual Mode)*: Repeat Steps 1–3 with a second free NextDNS account for **Account 2** (active Days 16–30).
+5. **Burn the Account Credentials:** Once your profile IDs are written down (and any Pro auto-renewal is cancelled if you don't want recurring billing), change your NextDNS password to random gibberish, log out, and close the temporary email tab so you cannot weaken your filter later.
 
 ---
 
@@ -201,7 +205,7 @@ Strict Indian UPI and banking apps monitor Accessibility Services for anti-fraud
 - For ultra-strict apps like **Google Pay (GPay)** — or if any banking app ever shows an Accessibility warning:
   1. Pull down Quick Settings and tap the **Safe Pay** tile **before** opening your payment app (or tap *Enter Safe Payment Mode* inside LockSight).
   2. Complete your payment normally — **Browsers and Shopping apps (Amazon, Flipkart) stay 100% open on locked NextDNS** so website checkouts never fail.
-  3. After **3 minutes**, LockSight automatically turns Accessibility back ON and restores suspended media apps hands-free! *(If you installed without `WRITE_SECURE_SETTINGS`, simply tap the 3-minute notification to flip LockSight back ON.)*
+  3. After **5 minutes**, LockSight automatically turns Accessibility back ON and restores suspended media apps hands-free! *(Allows 2 Safe Pay sessions per 20 minutes, followed by a brief 5-minute cooldown; Chrome/Edge/Brave remain protected by NextDNS + Domain Shield throughout.)*
 
 ### Google Pay (GPay) Quick Fix
 Always tap the **Safe Pay** Quick Settings tile (or enable it inside LockSight) **before** opening GPay.
