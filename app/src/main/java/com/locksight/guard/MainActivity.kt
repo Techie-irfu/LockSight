@@ -2873,44 +2873,70 @@ class MainActivity : AppCompatActivity() {
         Thread {
             try {
                 val installedVer = packageManager.getPackageInfo(packageName, 0).versionName ?: "1.2.0"
+                val defaultReleaseUrl = "https://github.com/Techie-irfu/LockSight/releases/latest"
+                var latestTag = ""
+                var releaseNotes = ""
+                var htmlUrl = defaultReleaseUrl
+                var downloadUrl = defaultReleaseUrl
+
                 val conn = (URL("https://api.github.com/repos/Techie-irfu/LockSight/releases/latest")
                     .openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     setRequestProperty("Accept", "application/vnd.github+json")
-                    setRequestProperty("User-Agent", "LockSight-Android")
+                    setRequestProperty("User-Agent", "LockSight-Android/$installedVer")
                     connectTimeout = 8000
                     readTimeout = 8000
                 }
+                val code = conn.responseCode
 
-                if (conn.responseCode != 200) {
-                    runOnUiThread { toast("No public release found yet on GitHub (Status ${conn.responseCode}).") }
-                    return@Thread
-                }
+                if (code == 200) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    conn.disconnect()
 
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                conn.disconnect()
+                    val json = JSONObject(body)
+                    latestTag = json.optString("tag_name", "").trim()
+                    releaseNotes = json.optString("body", "Bug fixes and improvements.")
+                    htmlUrl = json.optString("html_url", defaultReleaseUrl)
+                    downloadUrl = htmlUrl
 
-                val json = JSONObject(body)
-                val latestTag = json.optString("tag_name", "").trim()
-                val releaseNotes = json.optString("body", "Bug fixes and improvements.")
-                val htmlUrl = json.optString("html_url", "https://github.com/Techie-irfu/LockSight/releases/latest")
-                val displayLatest = if (latestTag.startsWith("v", ignoreCase = true)) latestTag else "v$latestTag"
-
-                // Prefer direct arm64 APK download URL if attached to the GitHub Release
-                var downloadUrl = htmlUrl
-                val assets = json.optJSONArray("assets")
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val asset = assets.getJSONObject(i)
-                        val name = asset.optString("name", "").lowercase()
-                        if (name.endsWith(".apk") && name.contains("arm64")) {
-                            downloadUrl = asset.optString("browser_download_url", htmlUrl)
-                            break
+                    val assets = json.optJSONArray("assets")
+                    if (assets != null) {
+                        for (i in 0 until assets.length()) {
+                            val asset = assets.getJSONObject(i)
+                            val name = asset.optString("name", "").lowercase()
+                            if (name.endsWith(".apk") && name.contains("arm64")) {
+                                downloadUrl = asset.optString("browser_download_url", htmlUrl)
+                                break
+                            }
                         }
+                    }
+                } else {
+                    conn.disconnect()
+                    // Zero-rate-limit fallback for 5G/4G CGNAT shared IPs (fixes HTTP 403 / 429!)
+                    val webConn = (URL(defaultReleaseUrl).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        requestMethod = "GET"
+                        setRequestProperty("User-Agent", "LockSight-Android/$installedVer")
+                        connectTimeout = 8000
+                        readTimeout = 8000
+                    }
+                    val location = webConn.getHeaderField("Location") ?: ""
+                    webConn.disconnect()
+
+                    if (location.contains("/releases/tag/")) {
+                        latestTag = location.substringAfter("/releases/tag/").substringBefore("?").trim()
+                        htmlUrl = location
+                        downloadUrl = "https://github.com/Techie-irfu/LockSight/releases/download/$latestTag/LockSight-$latestTag-arm64-v8a.apk"
+                        releaseNotes = "Open the GitHub Release page below to read the full changelog and download the recommended Windows Updater ZIP."
+                    } else {
+                        runOnUiThread { toast("Could not reach GitHub right now (Status $code). Try again shortly.") }
+                        return@Thread
                     }
                 }
 
+                val displayLatest = if (latestTag.startsWith("v", ignoreCase = true)) latestTag else "v$latestTag"
                 val isNewer = isVersionNewer(latestTag, installedVer)
+
                 runOnUiThread {
                     if (isNewer) {
                         val cleanedNotes = cleanMarkdownForDialog(releaseNotes)

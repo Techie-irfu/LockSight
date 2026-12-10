@@ -758,10 +758,11 @@ class LockSightAccessibilityService : AccessibilityService() {
                         val colorSpace = screenshot.colorSpace
                         val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
                         if (hwBitmap != null) {
-                            // 384px wide: 36% less RAM & bandwidth on low-end phones while staying sharper than 320px input!
-                            val targetW = 384
-                            val targetH = ((hwBitmap.height.toFloat() / hwBitmap.width.toFloat()) * targetW)
-                                .toInt().coerceIn(384, 864)
+                            // Preserve exact aspect ratio in BOTH Portrait (384x844) & Landscape (844x384)!
+                            val minSide = minOf(hwBitmap.width, hwBitmap.height).coerceAtLeast(1)
+                            val scaleFactor = 384f / minSide.toFloat()
+                            val targetW = (hwBitmap.width * scaleFactor).toInt().coerceIn(160, 896)
+                            val targetH = (hwBitmap.height * scaleFactor).toInt().coerceIn(160, 896)
                             val compactHw = Bitmap.createScaledBitmap(hwBitmap, targetW, targetH, true)
                             val softBitmap = compactHw.copy(Bitmap.Config.ARGB_8888, false)
                             if (compactHw != hwBitmap) compactHw.recycle()

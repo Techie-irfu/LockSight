@@ -29,6 +29,7 @@ class NsfwAiScanner(context: Context) {
     companion object {
         private const val TAG = "LockSightAI"
         private const val INPUT_SIZE = 320
+        private const val HIT_WINDOW_MS = 3500L
 
         private val LABELS = arrayOf(
             "FEMALE_GENITALIA_COVERED", // 0  (Level 2)
@@ -156,6 +157,7 @@ class NsfwAiScanner(context: Context) {
     private var lastFrameResult: ScanResult = ScanResult(false, 0f, 0f, 0f, 1f, "Standby", false)
     private var consecutiveHits = 0
     private var lastHitClass = -1
+    private var lastHitTimestampMs = 0L
 
     private data class Box(
         val x1: Float,
@@ -164,7 +166,8 @@ class NsfwAiScanner(context: Context) {
         val y2: Float,
         val score: Float,
         val classId: Int,
-        val sameAnchorMaleBreast: Float = 0f
+        val sameAnchorMaleBreast: Float = 0f,
+        val isMultiCue: Boolean = false
     )
 
     private data class PassOutcome(
@@ -229,22 +232,38 @@ class NsfwAiScanner(context: Context) {
             return lastFrameResult.copy(blocked = false, needsFastRecheck = false)
         }
 
+        // Aspect-preserving dual crops for BOTH Portrait (vertical split) AND Landscape (horizontal split)!
         val cropRegions = mutableListOf<Rect>()
-        if (h > (w * 1.30f).toInt()) {
-            val safeTop = (h * 0.06f).toInt()
-            val safeBottom = (h * 0.95f).toInt()
-            val usableH = (safeBottom - safeTop).coerceAtLeast(w)
-            val sliceH = min(usableH, (w * 1.15f).toInt())
+        when {
+            h > (w * 1.30f).toInt() -> {
+                val safeTop = (h * 0.06f).toInt()
+                val safeBottom = (h * 0.95f).toInt()
+                val usableH = (safeBottom - safeTop).coerceAtLeast(w)
+                val sliceH = min(usableH, (w * 1.15f).toInt())
 
-            val upperEnd = (safeTop + sliceH).coerceAtMost(h)
-            cropRegions.add(Rect(0, safeTop, w, upperEnd))
+                val upperEnd = (safeTop + sliceH).coerceAtMost(h)
+                cropRegions.add(Rect(0, safeTop, w, upperEnd))
 
-            val lowerStart = (safeBottom - sliceH).coerceAtLeast(safeTop)
-            if (lowerStart > safeTop + 20) {
-                cropRegions.add(Rect(0, lowerStart, w, safeBottom))
+                val lowerStart = (safeBottom - sliceH).coerceAtLeast(safeTop)
+                if (lowerStart > safeTop + 20) {
+                    cropRegions.add(Rect(0, lowerStart, w, safeBottom))
+                }
             }
-        } else {
-            cropRegions.add(Rect(0, 0, w, h))
+            w > (h * 1.30f).toInt() -> {
+                val safeLeft = (w * 0.06f).toInt()
+                val safeRight = (w * 0.94f).toInt()
+                val usableW = (safeRight - safeLeft).coerceAtLeast(h)
+                val sliceW = min(usableW, (h * 1.18f).toInt())
+
+                val leftEnd = (safeLeft + sliceW).coerceAtMost(w)
+                cropRegions.add(Rect(safeLeft, 0, leftEnd, h))
+
+                val rightStart = (safeRight - sliceW).coerceAtLeast(safeLeft)
+                if (rightStart > safeLeft + 20) {
+                    cropRegions.add(Rect(rightStart, 0, safeRight, h))
+                }
+            }
+            else -> cropRegions.add(Rect(0, 0, w, h))
         }
 
         var bestExplicit = 0f
@@ -265,10 +284,11 @@ class NsfwAiScanner(context: Context) {
                 if (winningBox == null || candidate.score > winningBox.score) {
                     winningBox = candidate
                 }
-                if (!diagOn && isExp && candidate.classId != 14 && candidate.score >= 0.80f) break
+                if (!diagOn && !candidate.isMultiCue && isExp && candidate.classId != 14 && candidate.score >= 0.80f) break
             }
         }
 
+        val now = System.currentTimeMillis()
         var blocked = false
         var needsFastRecheck = false
         var triggerLabel = "Clear"
@@ -277,8 +297,10 @@ class NsfwAiScanner(context: Context) {
             val cls = winningBox.classId
             val score = winningBox.score
             val className = LABELS[cls].replace("_", " ")
+            val isExplicitHit = EXPOSED_LEVEL1_CLASSES.contains(cls) || winningBox.isMultiCue
 
-            val isInstant = when (cls) {
+            // Multi-Cue hits NEVER trigger on 1 frame (always require 2-hit verification to keep reels false-positive free!)
+            val isInstant = !winningBox.isMultiCue && when (cls) {
                 4, 6 -> score >= 0.74f
                 14 -> score >= 0.88f
                 3, 2 -> score >= 0.85f
@@ -288,24 +310,35 @@ class NsfwAiScanner(context: Context) {
             if (isInstant) {
                 consecutiveHits = 0
                 lastHitClass = -1
+                lastHitTimestampMs = 0L
                 blocked = true
                 triggerLabel = "L$aiLevel: $className (${(score * 100).toInt()}%)"
             } else {
-                consecutiveHits = if (lastHitClass == cls) consecutiveHits + 1 else 1
-                lastHitClass = cls
+                val withinWindow = (now - lastHitTimestampMs) <= HIT_WINDOW_MS
+                val countsAsContinuation = withinWindow && (
+                        lastHitClass == cls ||
+                                (isExplicitHit && (EXPOSED_LEVEL1_CLASSES.contains(lastHitClass) || lastHitClass == -2))
+                        )
+                consecutiveHits = if (countsAsContinuation) consecutiveHits + 1 else 1
+                lastHitClass = if (winningBox.isMultiCue) -2 else cls
+                lastHitTimestampMs = now
+
                 if (consecutiveHits >= 2) {
                     consecutiveHits = 0
                     lastHitClass = -1
+                    lastHitTimestampMs = 0L
                     blocked = true
-                    triggerLabel = "L$aiLevel: $className (${(score * 100).toInt()}%)"
+                    val prefix = if (winningBox.isMultiCue) "L$aiLevel Scene: " else "L$aiLevel: "
+                    triggerLabel = "$prefix$className (${(score * 100).toInt()}%)"
                 } else {
                     needsFastRecheck = true
                     triggerLabel = "Verifying $className (${(score * 100).toInt()}%)"
                 }
             }
-        } else {
+        } else if ((now - lastHitTimestampMs) > HIT_WINDOW_MS) {
             consecutiveHits = 0
             lastHitClass = -1
+            lastHitTimestampMs = 0L
         }
 
         if (diagOn) {
@@ -370,7 +403,8 @@ class NsfwAiScanner(context: Context) {
         val maleFaceBoxes = mutableListOf<Box>()
         val maleBreastBoxes = mutableListOf<Box>()
         val rawCandidates = mutableListOf<Box>()
-        val bestDiagBoxPerClass = if (collectDiag) arrayOfNulls<Box>(LABELS.size) else null
+        val maxClassScores = FloatArray(LABELS.size)
+        val bestBoxPerClass = arrayOfNulls<Box>(LABELS.size)
         var hasFemaleExplicitContext = false
 
         try {
@@ -401,6 +435,7 @@ class NsfwAiScanner(context: Context) {
                                 } else {
                                     outBuf.get(a * d2 + 4 + c)
                                 }
+                                if (v > maxClassScores[c]) maxClassScores[c] = v
                                 if (v > bestScore) {
                                     bestScore = v
                                     bestCls = c
@@ -427,16 +462,20 @@ class NsfwAiScanner(context: Context) {
                             val x2 = (cx + bw * 0.5f).coerceIn(0f, activeW)
                             val y2 = (cy + bh * 0.5f).coerceIn(0f, activeH)
 
-                            // Record spatial box for every class >= 12% strictly when Dev Diagnostic is ON
-                            if (bestDiagBoxPerClass != null) {
+                            if (collectDiag) {
                                 for (c in LABELS.indices) {
                                     val v = if (isStandard) outBuf.get((4 + c) * numAnchors + a) else outBuf.get(a * d2 + 4 + c)
                                     if (v >= 0.12f) {
-                                        val prev = bestDiagBoxPerClass[c]
+                                        val prev = bestBoxPerClass[c]
                                         if (prev == null || v > prev.score) {
-                                            bestDiagBoxPerClass[c] = Box(x1, y1, x2, y2, v, c)
+                                            bestBoxPerClass[c] = Box(x1, y1, x2, y2, v, c, maleBreastScore)
                                         }
                                     }
+                                }
+                            } else if (bestCls != -1 && bestScore >= 0.34f) {
+                                val prev = bestBoxPerClass[bestCls]
+                                if (prev == null || bestScore > prev.score) {
+                                    bestBoxPerClass[bestCls] = Box(x1, y1, x2, y2, bestScore, bestCls, maleBreastScore)
                                 }
                             }
 
@@ -452,7 +491,7 @@ class NsfwAiScanner(context: Context) {
 
                             if (bestCls == -1 || bestCls == 1 || bestCls == 12 || bestCls == 5 || bestScore < 0.36f) continue
 
-                            if (FEMALE_EXPLICIT_CONTEXT_CLASSES.contains(bestCls) && bestScore >= 0.44f && bw >= 14f && bh >= 14f) {
+                            if (FEMALE_EXPLICIT_CONTEXT_CLASSES.contains(bestCls) && bestScore >= 0.42f && bw >= 14f && bh >= 14f) {
                                 hasFemaleExplicitContext = true
                             }
 
@@ -473,9 +512,14 @@ class NsfwAiScanner(context: Context) {
             return PassOutcome(null, "err", "")
         }
 
-        val rawSummary = if (bestDiagBoxPerClass != null) {
-            val (scrSkin, ctrSkin) = computeFrameSkinProfile(activeW, activeH)
-            val boxesText = bestDiagBoxPerClass
+        var cachedSkinProfile: Pair<Float, Float>? = null
+        fun getSkinProfile(): Pair<Float, Float> {
+            return cachedSkinProfile ?: computeFrameSkinProfile(activeW, activeH).also { cachedSkinProfile = it }
+        }
+
+        val rawSummary = if (collectDiag) {
+            val (scrSkin, ctrSkin) = getSkinProfile()
+            val boxesText = bestBoxPerClass
                 .filterNotNull()
                 .sortedByDescending { it.score }
                 .take(7)
@@ -492,13 +536,9 @@ class NsfwAiScanner(context: Context) {
         if (rawCandidates.isEmpty()) return PassOutcome(null, rawSummary, "")
 
         val allFaceBoxes = femaleFaceBoxes + maleFaceBoxes
-        val verified = rawCandidates.filter { box ->
-            meetsLevelThreshold(box.classId, box.score, aiLevel, hasFemaleExplicitContext)
-        }.sortedByDescending { it.score }
-
         val notes = if (collectDiag) mutableListOf<String>() else null
 
-        for (box in verified) {
+        fun verifyBoxSafety(box: Box): Boolean {
             val shortName = SHORT_LABELS[box.classId]
             val bw = (box.x2 - box.x1).toInt()
             val bh = (box.y2 - box.y1).toInt()
@@ -506,7 +546,7 @@ class NsfwAiScanner(context: Context) {
             val overlapsFace = allFaceBoxes.any { face -> computeIoU(box, face) >= 0.16f || isCenterInside(box, face) }
             if (overlapsFace) {
                 notes?.add("SKIP_FACE($shortName:${(box.score * 100).toInt()}%)")
-                continue
+                return false
             }
 
             if (CHEST_OR_MIDRIFF_CLASSES.contains(box.classId)) {
@@ -518,7 +558,7 @@ class NsfwAiScanner(context: Context) {
 
                 if ((effectiveMb >= 0.14f && box.score < 0.92f) || (maleFaceOwner && box.score < 0.92f)) {
                     notes?.add("SKIP_MALE($shortName:${(box.score * 100).toInt()}%,mb=${(effectiveMb * 100).toInt()}%,mOwn=$maleFaceOwner)")
-                    continue
+                    return false
                 }
             }
 
@@ -532,7 +572,7 @@ class NsfwAiScanner(context: Context) {
                 }
                 if (isBlurredCensor) {
                     notes?.add("SKIP_BLUR($shortName:${(box.score * 100).toInt()}%,sh=${"%.1f".format(innerSharp)})")
-                    continue
+                    return false
                 }
             }
 
@@ -541,30 +581,79 @@ class NsfwAiScanner(context: Context) {
                 whiteOrGreyRatio >= 0.34f && box.score < 0.91f
             ) {
                 notes?.add("SKIP_WHITE_OBJ($shortName:${(box.score * 100).toInt()}%,wht=${(whiteOrGreyRatio * 100).toInt()}%,skin=${(innerSkinRatio * 100).toInt()}%)")
-                continue
+                return false
             }
 
             if (EXPOSED_LEVEL1_CLASSES.contains(box.classId) || box.classId == 13) {
-                val minSkin = if (box.classId == 14 && !hasFemaleExplicitContext) 0.34f else 0.24f
+                val minSkin = when {
+                    box.classId == 14 && !hasFemaleExplicitContext -> 0.34f
+                    box.isMultiCue -> 0.28f
+                    else -> 0.24f
+                }
                 if (innerSkinRatio < minSkin) {
                     notes?.add("SKIP_SKIN($shortName:${(box.score * 100).toInt()}%,skin=${(innerSkinRatio * 100).toInt()}%,wht=${(whiteOrGreyRatio * 100).toInt()}%)")
-                    continue
+                    return false
                 }
             }
 
-            val passNote = "PASS($shortName:${(box.score * 100).toInt()}% ${bw}x${bh} skin=${(innerSkinRatio * 100).toInt()}% wht=${(whiteOrGreyRatio * 100).toInt()}% sh=${"%.1f".format(innerSharp)})"
+            val tag = if (box.isMultiCue) "PASS_FUSION" else "PASS"
+            val passNote = "$tag($shortName:${(box.score * 100).toInt()}% ${bw}x${bh} skin=${(innerSkinRatio * 100).toInt()}% wht=${(whiteOrGreyRatio * 100).toInt()}% sh=${"%.1f".format(innerSharp)})"
             notes?.add(passNote)
             Log.d(TAG, passNote)
-            return PassOutcome(box, rawSummary, notes?.joinToString(";") ?: "")
+            return true
+        }
+
+        // 1. Standard Single-Box Threshold Pass
+        val verified = rawCandidates.filter { box ->
+            meetsLevelThreshold(box.classId, box.score, aiLevel, hasFemaleExplicitContext)
+        }.sortedByDescending { it.score }
+
+        for (box in verified) {
+            if (verifyBoxSafety(box)) {
+                return PassOutcome(box, rawSummary, notes?.joinToString(";") ?: "")
+            }
+        }
+
+        // 2. Precision Multi-Cue Scene Fusion (Catches side-angle & obscured explicit videos; always requires 2-hit verification!)
+        val fGen = maxClassScores[4]
+        val mGen = maxClassScores[14]
+        val fBrst = maxClassScores[3]
+        val fBrstCov = maxClassScores[16]
+        val butt = maxClassScores[2]
+        val belly = maxClassScores[13]
+        val faceF = maxClassScores[1]
+
+        val fusionCandidate: Box? = when {
+            // Cue A: Exposed Female Genitalia + secondary explicit cue or heavy center bare skin
+            fGen >= 0.36f && (butt >= 0.38f || fBrst >= 0.40f || getSkinProfile().second >= 0.52f) ->
+                bestBoxPerClass[4]?.copy(isMultiCue = true)
+
+            // Cue B: Exposed Male Genitalia + female anatomical context (never triggers on shirtless men!)
+            mGen >= 0.42f && (fBrst >= 0.40f || butt >= 0.36f || (belly >= 0.50f && faceF >= 0.45f && getSkinProfile().second >= 0.45f)) ->
+                bestBoxPerClass[14]?.copy(isMultiCue = true)
+
+            // Cue C: Exposed Female Breast (strictly beating covered-breast score -> excludes bikinis!) + explicit lower cue
+            fBrst >= 0.52f && (fBrst > fBrstCov + 0.12f) && (
+                    butt >= 0.28f ||
+                            fGen >= 0.16f ||
+                            mGen >= 0.25f ||
+                            (belly >= 0.55f && (fGen >= 0.14f || butt >= 0.14f || mGen >= 0.20f))
+                    ) -> bestBoxPerClass[3]?.copy(isMultiCue = true)
+
+            // Cue D: Exposed Buttocks + explicit cue or dominant bare-skin center (excludes clothed jeans/gym shorts!)
+            butt >= 0.58f && (fGen >= 0.18f || mGen >= 0.25f || fBrst >= 0.35f || getSkinProfile().second >= 0.72f) ->
+                bestBoxPerClass[2]?.copy(isMultiCue = true)
+
+            else -> null
+        }
+
+        if (fusionCandidate != null && verifyBoxSafety(fusionCandidate)) {
+            return PassOutcome(fusionCandidate, rawSummary, notes?.joinToString(";") ?: "")
         }
 
         return PassOutcome(null, rawSummary, notes?.joinToString(";") ?: "")
     }
 
-    /**
-     * Diagnostic-only spatial skin profiler (<0.05ms, never called when Dev Logger is OFF).
-     * Returns (fullFrameSkinRatio, centerZoneSkinRatio).
-     */
     private fun computeFrameSkinProfile(activeW: Float, activeH: Float): Pair<Float, Float> {
         val maxX = activeW.toInt().coerceIn(2, INPUT_SIZE)
         val maxY = activeH.toInt().coerceIn(2, INPUT_SIZE)
