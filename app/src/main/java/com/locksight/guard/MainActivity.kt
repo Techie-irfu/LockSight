@@ -253,6 +253,7 @@ class MainActivity : AppCompatActivity() {
             val now = System.currentTimeMillis()
             val hasRunningCountdown = p.getLong("gplinks_bypass_until", 0L) > now ||
                     p.getLong("multi_user_ready_at", 0L) > now ||
+                    p.getLong("multi_user_active_until", 0L) > now ||
                     p.getLong("ai_cooldown_ready_at", 0L) > now ||
                     p.getLong("full_vpn_ready_at", 0L) > now ||
                     p.getLong("full_vpn_active_until", 0L) > now ||
@@ -273,6 +274,7 @@ class MainActivity : AppCompatActivity() {
         PolicyController.revertToMainDnsIfExpired(this)
         PolicyController.checkAndRelockFullVpn(this)
         PolicyController.checkAndRelockAdb(this)
+        PolicyController.checkAndRelockMultiUser(this)
         PolicyController.prewarmExcludedAppCachesAsync(this)
 
         val prefs = PolicyController.prefs(this)
@@ -369,6 +371,7 @@ class MainActivity : AppCompatActivity() {
         PolicyController.revertToMainDnsIfExpired(this)
         PolicyController.checkAndRestoreSafePayIfExpired(this)
         PolicyController.handleSelfHealAccessibility(this)
+        PolicyController.checkAndRelockMultiUser(this)
         if (skipNextResumeRender) {
             skipNextResumeRender = false
         } else {
@@ -868,12 +871,15 @@ class MainActivity : AppCompatActivity() {
 
             if (isSealed) {
                 addView(makeBody("Your NextDNS configuration is permanently sealed into Android's protected storage."))
-                addView(makeStatusRow("Account 1 Main (1–15)", prefs.getString("acc1_main", "") ?: "", true))
-                addView(makeStatusRow("Account 1 Bypass (1–15)", prefs.getString("acc1_bypass", "") ?: "", true))
-
                 val savedAcc2Main = prefs.getString("acc2_main", "") ?: ""
                 val savedAcc2Bypass = prefs.getString("acc2_bypass", "") ?: ""
-                if (isAcc2Sealed && savedAcc2Main.isNotBlank()) {
+                val hasDualAcc = isAcc2Sealed && savedAcc2Main.isNotBlank()
+                val acc1Days = if (hasDualAcc) "1–15" else "1–30"
+
+                addView(makeStatusRow("Account 1 Main ($acc1Days)", prefs.getString("acc1_main", "") ?: "", true))
+                addView(makeStatusRow("Account 1 Bypass ($acc1Days)", prefs.getString("acc1_bypass", "") ?: "", true))
+
+                if (hasDualAcc) {
                     addView(makeStatusRow("Account 2 Main (16–30)", savedAcc2Main, true))
                     addView(makeStatusRow("Account 2 Bypass (16–30)", savedAcc2Bypass, true))
                 }
@@ -1288,29 +1294,42 @@ class MainActivity : AppCompatActivity() {
             })
         })
 
-        // --- CARD 6: FULL SYSTEM VPN ACCESS ---
+// --- CARD 6: FULL SYSTEM VPN ACCESS ---
         rootLayout.addView(makeCard().apply {
+            val isVpnLocked = PolicyController.isVpnLocked(this@MainActivity)
             val readyAt = prefs.getLong("full_vpn_ready_at", 0L)
             val activeUntil = prefs.getLong("full_vpn_active_until", 0L)
             val now = System.currentTimeMillis()
             val isReadyToActivate = readyAt in 1..now
             val isCurrentlyUnlocked = activeUntil > now
+            val isDaylight = PolicyController.isDaylightWindow()
 
             val subTitle = when {
                 isCurrentlyUnlocked -> "UNLOCKED (${(activeUntil - now) / 60000L}m left)"
                 readyAt > now -> "Cooldown: ${(readyAt - now) / 3600000L}h ${((readyAt - now) % 3600000L) / 60000L}m left"
-                isReadyToActivate -> "Ready to Activate (7 AM – 6 PM)"
-                else -> "Locked (Daylight Timer: 7 AM – 6 PM)"
+                isReadyToActivate && isDaylight -> "Ready to Activate (7 AM – 6 PM)"
+                isReadyToActivate -> "Countdown Done • Waiting for Daylight (7 AM – 6 PM)"
+                isVpnLocked -> "LOCKED (Daylight Timer: 7 AM – 6 PM)"
+                else -> "UNLOCKED (Tap Red Button Below to Lock VPN)"
             }
             addView(makeCardHeader("🛡️", "#0EA5E9", "Full System VPN Access", subTitle))
             addView(makeBody("For genuine work requiring a full VPN alongside browsers. Requires a 6h or 12h countdown, sends a notification when ready, and only activates during Daylight (7:00 AM – 6:00 PM) for 60 minutes."))
+
+            addView(makeButton(
+                if (isVpnLocked && !isCurrentlyUnlocked) "✓ Full System VPN Locked" else "Lock Full VPN Immediately",
+                "#EF4444",
+                !isVpnLocked || isCurrentlyUnlocked
+            ) {
+                toast(PolicyController.lockFullVpnNow(this@MainActivity))
+                renderScreen()
+            })
 
             val vpnRunning = readyAt > now
             val vpnHours = prefs.getInt("full_vpn_countdown_hours", 6)
             addView(makeButton(
                 if (vpnRunning && vpnHours == 6) "Cancel 6-Hour Full VPN Countdown" else "Start 6-Hour Full VPN Countdown",
                 if (vpnRunning && vpnHours == 6) "#EF4444" else "#0284C7",
-                !isCurrentlyUnlocked && (!vpnRunning || vpnHours == 6)
+                isVpnLocked && !isCurrentlyUnlocked && (!vpnRunning || vpnHours == 6)
             ) {
                 if (vpnRunning && vpnHours == 6) {
                     toast(PolicyController.cancelFullVpnCountdown(this@MainActivity))
@@ -1323,7 +1342,7 @@ class MainActivity : AppCompatActivity() {
             addView(makeButton(
                 if (vpnRunning && vpnHours == 12) "Cancel 12-Hour Full VPN Countdown" else "Start 12-Hour Full VPN Countdown",
                 if (vpnRunning && vpnHours == 12) "#EF4444" else "#0369A1",
-                !isCurrentlyUnlocked && (!vpnRunning || vpnHours == 12)
+                isVpnLocked && !isCurrentlyUnlocked && (!vpnRunning || vpnHours == 12)
             ) {
                 if (vpnRunning && vpnHours == 12) {
                     toast(PolicyController.cancelFullVpnCountdown(this@MainActivity))
@@ -1333,75 +1352,84 @@ class MainActivity : AppCompatActivity() {
                 }
                 renderScreen()
             })
-            addView(makeButton("Activate 1-Hour Full VPN Window (7 AM – 6 PM)", "#10B981", isReadyToActivate) {
+            addView(makeButton(
+                if (isReadyToActivate && !isDaylight) "Ready • Waiting for Daylight (7 AM – 6 PM)"
+                else "Activate 1-Hour Full VPN Window (7 AM – 6 PM)",
+                "#10B981",
+                isReadyToActivate && isDaylight
+            ) {
                 toast(PolicyController.activateFullVpnWindow(this@MainActivity, 60) { renderScreen() })
-            })
-            addView(makeButton("Lock Full VPN Immediately", "#EF4444", true) {
-                toast(PolicyController.lockFullVpnNow(this@MainActivity))
-                renderScreen()
             })
         })
 
-// --- CARD 6B: OPTIONAL MULTI-USER, SYSTEM CLONER & PRIVATE SPACE LOCK ---
+        // --- CARD 6B: OPTIONAL MULTI-USER, SYSTEM CLONER & PRIVATE SPACE LOCK ---
         rootLayout.addView(makeCard().apply {
             val isMultiLocked = PolicyController.isMultiUserLocked(this@MainActivity)
             val readyAt = prefs.getLong("multi_user_ready_at", 0L)
+            val activeUntil = prefs.getLong("multi_user_active_until", 0L)
             val now = System.currentTimeMillis()
+            val isCurrentlyUnlocked = activeUntil > now
             val isReady = readyAt in 1..now
+            val isDaylight = PolicyController.isDaylightWindow()
 
             val status = when {
+                isCurrentlyUnlocked -> "UNLOCKED (${(activeUntil - now) / 60000L}m left • Auto-Relocks)"
                 !isMultiLocked -> "OPTIONAL • Currently Unlocked"
                 readyAt > now -> "Unlock Countdown: ${(readyAt - now) / 3600000L}h ${((readyAt - now) % 3600000L) / 60000L}m left"
-                isReady -> "Ready to Unlock (Daylight 7 AM – 6 PM)"
+                isReady && isDaylight -> "Ready to Activate (Daylight 7 AM – 6 PM)"
+                isReady -> "Countdown Done • Waiting for Daylight (7 AM – 6 PM)"
                 else -> "LOCKED (Multiple Users, System Cloner & Private Space Blocked)"
             }
             addView(makeCardHeader("👥", "#EC4899", "Multi-User & System Cloner Vault (Optional)", status))
-            addView(makeBody("Closes secondary-OS loopholes by blocking new Multiple Users, Guest Mode, System Cloner, Work Profiles, and Android Private Space. Regular App Cloner (Dual WhatsApp) and File Private Safe remain 100% usable."))
+            addView(makeBody("Closes secondary-OS loopholes by blocking new Multiple Users, Guest Mode, System Cloner, Work Profiles, and Android Private Space. File Private Safe and existing cloned apps stay intact. Unlocks for 1 hour during Daylight (7 AM – 6 PM) then auto-relocks."))
 
             addView(makeButton(
-                if (isMultiLocked) "✓ Multi-User, System Cloner & Private Space Locked" else "Lock Multi-User, System Cloner & Private Space",
+                if (isMultiLocked && !isCurrentlyUnlocked) "✓ Multi-User, System Cloner & Private Space Locked"
+                else "Lock Multi-User, System Cloner & Private Space Now",
                 "#EC4899",
-                !isMultiLocked
+                !isMultiLocked || isCurrentlyUnlocked
             ) {
                 toast(PolicyController.lockMultiUserAndClonerNow(this@MainActivity))
                 renderScreen()
             })
-            if (isMultiLocked) {
-                val multiRunning = readyAt > now
-                val multiHours = prefs.getInt("multi_user_countdown_hours", 6)
-                addView(makeButton(
-                    if (multiRunning && multiHours == 6) "Cancel 6-Hour Unlock Countdown" else "Start 6-Hour Unlock Countdown",
-                    if (multiRunning && multiHours == 6) "#EF4444" else "#334155",
-                    !multiRunning || multiHours == 6
-                ) {
-                    if (multiRunning && multiHours == 6) {
-                        toast(PolicyController.cancelMultiUserCountdown(this@MainActivity))
-                    } else {
-                        PolicyController.startMultiUserUnlockCountdown(this@MainActivity, 6) { renderScreen() }
-                        toast("6-Hour Multi-User unlock countdown started.")
-                    }
-                    renderScreen()
-                })
-                addView(makeButton(
-                    if (multiRunning && multiHours == 12) "Cancel 12-Hour Unlock Countdown" else "Start 12-Hour Unlock Countdown",
-                    if (multiRunning && multiHours == 12) "#EF4444" else "#1E293B",
-                    !multiRunning || multiHours == 12
-                ) {
-                    if (multiRunning && multiHours == 12) {
-                        toast(PolicyController.cancelMultiUserCountdown(this@MainActivity))
-                    } else {
-                        PolicyController.startMultiUserUnlockCountdown(this@MainActivity, 12) { renderScreen() }
-                        toast("12-Hour Multi-User unlock countdown started.")
-                    }
-                    renderScreen()
-                })
-                if (isReady) {
-                    addView(makeButton("Unlock Multi-User & System Cloner (7 AM – 6 PM)", "#10B981", true) {
-                        toast(PolicyController.unlockMultiUserNow(this@MainActivity))
-                        renderScreen()
-                    })
+
+            val multiRunning = readyAt > now
+            val multiHours = prefs.getInt("multi_user_countdown_hours", 6)
+            addView(makeButton(
+                if (multiRunning && multiHours == 6) "Cancel 6-Hour Unlock Countdown" else "Start 6-Hour Unlock Countdown",
+                if (multiRunning && multiHours == 6) "#EF4444" else "#334155",
+                isMultiLocked && !isCurrentlyUnlocked && (!multiRunning || multiHours == 6)
+            ) {
+                if (multiRunning && multiHours == 6) {
+                    toast(PolicyController.cancelMultiUserCountdown(this@MainActivity))
+                } else {
+                    PolicyController.startMultiUserUnlockCountdown(this@MainActivity, 6) { renderScreen() }
+                    toast("6-Hour Multi-User unlock countdown started.")
                 }
-            }
+                renderScreen()
+            })
+            addView(makeButton(
+                if (multiRunning && multiHours == 12) "Cancel 12-Hour Unlock Countdown" else "Start 12-Hour Unlock Countdown",
+                if (multiRunning && multiHours == 12) "#EF4444" else "#1E293B",
+                isMultiLocked && !isCurrentlyUnlocked && (!multiRunning || multiHours == 12)
+            ) {
+                if (multiRunning && multiHours == 12) {
+                    toast(PolicyController.cancelMultiUserCountdown(this@MainActivity))
+                } else {
+                    PolicyController.startMultiUserUnlockCountdown(this@MainActivity, 12) { renderScreen() }
+                    toast("12-Hour Multi-User unlock countdown started.")
+                }
+                renderScreen()
+            })
+            addView(makeButton(
+                if (isReady && !isDaylight) "Ready • Waiting for Daylight (7 AM – 6 PM)"
+                else "Activate 1-Hour Multi-User Window (7 AM – 6 PM)",
+                "#10B981",
+                isReady && isDaylight
+            ) {
+                toast(PolicyController.unlockMultiUserNow(this@MainActivity) { renderScreen() })
+                renderScreen()
+            })
         })
 
         // --- CARD 7: SEPARATE ADB & DEVELOPER OPTIONS LOCK ---
@@ -1411,11 +1439,13 @@ class MainActivity : AppCompatActivity() {
             val now = System.currentTimeMillis()
             val isReadyToActivate = readyAt in 1..now
             val isCurrentlyUnlocked = activeUntil > now
+            val isDaylight = PolicyController.isDaylightWindow()
 
             val statusLabel = when {
                 isCurrentlyUnlocked -> "ADB UNLOCKED (${(activeUntil - now) / 60000L} mins remaining)"
                 readyAt > now -> "Countdown: ${(readyAt - now) / 3600000L}h ${((readyAt - now) % 3600000L) / 60000L}m remaining"
-                isReadyToActivate -> "Ready! Tap Activate (7 AM – 6 PM Only)"
+                isReadyToActivate && isDaylight -> "Ready! Tap Activate (7 AM – 6 PM Only)"
+                isReadyToActivate -> "Countdown Done • Waiting for Daylight (7 AM – 6 PM)"
                 isAdbLocked -> "LOCKED (USB & Wireless ADB Disabled)"
                 else -> "UNLOCKED (Tap Red Button Below to Lock ADB)"
             }
@@ -1458,7 +1488,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 renderScreen()
             })
-            addView(makeButton("Activate 1-Hour ADB Window (7 AM – 6 PM Only)", "#10B981", isReadyToActivate) {
+            addView(makeButton(
+                if (isReadyToActivate && !isDaylight) "Ready • Waiting for Daylight (7 AM – 6 PM)"
+                else "Activate 1-Hour ADB Window (7 AM – 6 PM Only)",
+                "#10B981",
+                isReadyToActivate && isDaylight
+            ) {
                 toast(PolicyController.activateAdbWindow1Hour(this@MainActivity) { renderScreen() })
             })
             addView(makeButton("Extend Active ADB by +1 Hour (Daytime)", "#0284C7", isCurrentlyUnlocked) {

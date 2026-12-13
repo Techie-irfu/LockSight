@@ -42,6 +42,7 @@ object PolicyController {
     private var adbCountdownRunnable: Runnable? = null
     private var adbWindowRunnable: Runnable? = null
     private var multiUserCountdownRunnable: Runnable? = null
+    private var multiUserWindowRunnable: Runnable? = null
 
     @Volatile private var cachedBrowsers: Set<String>? = null
     @Volatile private var cachedEligibleGames: List<Pair<String, String>>? = null
@@ -1194,7 +1195,7 @@ object PolicyController {
         }
     }
 
-    // --- 8B. OPTIONAL MULTI-USER, SYSTEM CLONER & PRIVATE SPACE LOCK (6H / 12H — PROPERLY CANCELLABLE!) ---
+    // --- 8B. OPTIONAL MULTI-USER, SYSTEM CLONER & PRIVATE SPACE LOCK (6H/12H -> 1-HOUR DAYLIGHT WINDOW) ---
     fun isMultiUserLocked(ctx: Context): Boolean {
         if (!isDeviceOwner(ctx)) return false
         return try {
@@ -1210,6 +1211,8 @@ object PolicyController {
         if (!isDeviceOwner(ctx)) return "Requires Device Owner mode."
         multiUserCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
         multiUserCountdownRunnable = null
+        multiUserWindowRunnable?.let { timerHandler.removeCallbacks(it) }
+        multiUserWindowRunnable = null
 
         val dpm = dpm(ctx)
         val admin = admin(ctx)
@@ -1220,9 +1223,10 @@ object PolicyController {
         }
         prefs(ctx).edit()
             .putLong("multi_user_ready_at", 0L)
+            .putLong("multi_user_active_until", 0L)
             .putInt("multi_user_countdown_hours", 0)
             .commit()
-        return "Multiple Users, Guest Mode, System Cloner & Private Space are now LOCKED. (Dual Apps stay usable!)"
+        return "Multiple Users, Guest Mode, System Cloner & Private Space are now LOCKED."
     }
 
     fun startMultiUserUnlockCountdown(ctx: Context, hours: Int, onUpdate: () -> Unit) {
@@ -1240,7 +1244,7 @@ object PolicyController {
                 sendTimerNotification(
                     appCtx,
                     "Multi-User / Cloner Unlock Ready",
-                    "Your $hours-hour countdown finished. Activate during Daylight (7 AM – 6 PM).",
+                    "Your $hours-hour countdown finished. Activate your 1-hour window during Daylight (7 AM – 6 PM).",
                     1013
                 )
                 onUpdate()
@@ -1261,27 +1265,58 @@ object PolicyController {
         return "Multi-User unlock countdown cancelled. Vault remains locked."
     }
 
-    fun unlockMultiUserNow(ctx: Context): String {
-        if (!isDeviceOwner(ctx)) return "Requires Device Owner mode."
-        val readyAt = prefs(ctx).getLong("multi_user_ready_at", 0L)
-        if (readyAt == 0L || System.currentTimeMillis() < readyAt) return "Countdown not finished yet."
+    fun unlockMultiUserNow(ctx: Context, onUpdate: () -> Unit = {}): String {
+        val appCtx = ctx.applicationContext
+        if (!isDeviceOwner(appCtx)) return "Requires Device Owner mode."
+        val readyAt = prefs(appCtx).getLong("multi_user_ready_at", 0L)
+        val now = System.currentTimeMillis()
+        if (readyAt == 0L || now < readyAt) return "Countdown not finished yet."
         if (!isDaylightWindow()) return "Blocked: Can only be unlocked in Daylight (7:00 AM – 6:00 PM)."
 
         multiUserCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
         multiUserCountdownRunnable = null
+        multiUserWindowRunnable?.let { timerHandler.removeCallbacks(it) }
 
-        val dpm = dpm(ctx)
-        val admin = admin(ctx)
+        val dpm = dpm(appCtx)
+        val admin = admin(appCtx)
         try { dpm.clearUserRestriction(admin, UserManager.DISALLOW_ADD_USER) } catch (_: Exception) {}
         try { dpm.clearUserRestriction(admin, UserManager.DISALLOW_ADD_MANAGED_PROFILE) } catch (_: Exception) {}
         if (Build.VERSION.SDK_INT >= 35) {
             try { dpm.clearUserRestriction(admin, "no_add_private_profile") } catch (_: Exception) {}
         }
-        prefs(ctx).edit()
+
+        val lockAt = now + (60 * 60 * 1000L)
+        prefs(appCtx).edit()
             .putLong("multi_user_ready_at", 0L)
+            .putLong("multi_user_active_until", lockAt)
             .putInt("multi_user_countdown_hours", 0)
             .commit()
-        return "Multi-User, System Cloner & Private Space Unlocked."
+
+        val runnable = Runnable {
+            val savedUntil = prefs(appCtx).getLong("multi_user_active_until", 0L)
+            if (savedUntil == lockAt && System.currentTimeMillis() >= savedUntil) {
+                checkAndRelockMultiUser(appCtx)
+                sendTimerNotification(
+                    appCtx,
+                    "Multi-User & System Cloner Relocked",
+                    "Your 1-hour Multi-User unlock window expired. Secondary spaces are locked again.",
+                    1014
+                )
+                onUpdate()
+            }
+        }
+        multiUserWindowRunnable = runnable
+        timerHandler.postDelayed(runnable, 60 * 60 * 1000L + 1000L)
+        onUpdate()
+        return "Multi-User & System Cloner unlocked for 1 Hour!"
+    }
+
+    fun checkAndRelockMultiUser(ctx: Context) {
+        if (!isDeviceOwner(ctx)) return
+        val activeUntil = prefs(ctx).getLong("multi_user_active_until", 0L)
+        if (activeUntil > 0L && System.currentTimeMillis() >= activeUntil) {
+            lockMultiUserAndClonerNow(ctx)
+        }
     }
 
     // --- 9. SAFE ACCESSIBILITY PERMIT ---
