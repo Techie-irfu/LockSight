@@ -58,10 +58,10 @@ I spent over a year testing almost every blocker available on Android — Bulldo
 - **Aegis Neural Core (3 Sensitivity Levels):** 100% offline anatomical vision guard running on Microsoft ONNX Runtime (`320n.onnx`). Includes face-overlap rejection, zero-CPU idle sleep, and separate exclusion lists for **Games/Emulators** and **Banking/KYC/Document apps**.
 - **Universal Search & Mixed-Domain Guard:** Blocks explicit searches and mixed-content torrent sites across browsers and social apps while exempting AI chats (Gemini, ChatGPT, Claude), Notes, and WhatsApp.
 - **Unified Domain & Keyword Shield (102+ Built-In Rules):** Uses Enterprise Device Owner policies to block mixed-content adult hosts, explicit `/xxx` paths, and adult search queries natively inside Chrome, Edge, and Brave—even while Accessibility is paused during Safe Payment Mode—and lets you permanently add rotated domains and search keywords inside LockSight without needing your burned NextDNS account.
-- **Zen Sanctuary Mode & Clean Streak:** Full-screen urge lockout with melodic wind chimes/ocean swells, 4-4-4 box breathing, and an interactive focus game.
+- **Zen Sanctuary Mode & Clean Streak:** Full-screen urge lockout with 4 offline nature soundscapes (Forest Birds, Gentle Rain, Ocean Waves, Mountain Wind, 4-4-4 box breathing, and 2 focus arcade games (Neon Brick Breaker & Neural Pulse Memory.
 - **Multi-Faith Personalization:** Tailor daily reflections and accountability checklists to **Islamic**, **Hindu**, **Christian**, **Universal (Neuroscience/Stoicism)**, or **Minimal** mode.
 - **Zero-Backend In-App Updater:** Checks GitHub Releases directly from `Menu -> About`.
-- **Optional Multi-User & System Cloner Vault:** Blocks secondary hidden OS spaces (Multiple Users, Guest Mode, OnePlus/ColorOS System Cloner, Work Profiles, and Android 15+ Private Space) behind a 12-hour Daylight-only countdown, while keeping regular Dual Apps (like Dual WhatsApp) and File Private Safe 100% usable.
+- **Optional Multi-User & System Cloner Vault:** Blocks secondary hidden OS spaces (Multiple Users, Guest Mode, OnePlus/ColorOS System Cloner, Work Profiles, and Android 15+ Private Space) behind a 6h/12h Daylight-only countdown with 1-hour auto-relock, while keeping regular Dual Apps (like Dual WhatsApp) and File Private Safe 100% usable.
 
 ---
 
@@ -76,11 +76,11 @@ I spent over a year testing almost every blocker available on Android — Bulldo
      - *If you can afford NextDNS Pro ($1.99/mo or $19.90/yr):* Upgrade on **1 account** for unlimited queries—no rotation needed. **Auto-Renewal Cancel Trick:** If you plan to burn your NextDNS login credentials after setup, **cancel auto-renewal right after paying** (in NextDNS Billing or your card/PayPal/UPI Autopay settings) *before* burning the account. Your paid month or year stays 100% active without silently auto-charging you later!
      - *If you want 100% Free:* Use LockSight's **Dual Mode** with **2 free NextDNS accounts** (LockSight rotates automatically every 15 days for **600,000 free queries/month**).
 2. Configure your **Main Profile** *(tuned strictly for adult-content blocking so normal websites, blogs, and streaming sites never get false-blocked after you burn your login)*:
-   - **Parental Control (Mandatory):** Add **Porn** Under Categories, turn **Force SafeSearch** ON, turn **Block Bypass Methods** ON, and keep **YouTube Restricted Mode** OFF (so YouTube comments keep working).
+   - **Parental Control (Mandatory):** Add **Porn** under Categories, turn **Force SafeSearch** ON, turn **Block Bypass Methods** ON, and keep **YouTube Restricted Mode** OFF (so YouTube comments keep working).
    - **Security:** Keep **Cryptocurrency Mining** ON and **Keep `AI-Driven Threat Detection`, `Newly Registered Domains`, `Dynamic DNS`, and `Threat Intelligence Feeds` OFF** unless you explicitly want stricter security filtering—they frequently false-block normal/streaming sites even when allowlisted.
    - **Privacy:** Keep **NextDNS Ads & Trackers Blocklist** ON and turn **Allow Tracking Links** ON (prevents broken shopping links).
    - **Settings:** Turn **Block CSAM** ON, **Anonymized EDNS Client Subnet** ON and **Cache Boost** ON (lowest gaming ping + cuts monthly query usage nearly in half).
-3. **Create Your Ad-Bypass Profile:** Scroll to the bottom of NextDNS **Settings**, click **Duplicate**, and remove *only* the *NextDNS Ads & Trackers Blocklist* Under Privacy Tab on the duplicate profile (keep Pornography & Bypass blocking 100% ON). Copy both 6-character profile IDs.
+3. **Create Your Ad-Bypass Profile:** Scroll to the bottom of NextDNS **Settings**, click **Duplicate**, and remove *only* the *NextDNS Ads & Trackers Blocklist* under the Privacy tab on the duplicate profile (keep Pornography & Bypass blocking 100% ON). Copy both 6-character profile IDs.
 4. *(Optional — Free Dual Mode)*: Repeat Steps 1–3 with a second free NextDNS account for **Account 2** (active Days 16–30).
 5. **Burn the Account Credentials:** Once your profile IDs are written down (and any Pro auto-renewal is cancelled if you don't want recurring billing), change your NextDNS password to random gibberish, log out, and close the temporary email tab so you cannot weaken your filter later.
 
@@ -124,6 +124,7 @@ adb shell pm list users
   adb shell pm remove-user 999
   ```
 - Re-run `adb shell pm list users` and `adb shell dumpsys account | findstr "Account {"` to confirm only `User 0` remains and zero accounts are listed, then run the LockSight installer.
+- **If `dumpsys account` still lists stubborn app accounts (such as Instagram, Threads, Opera, Zepto, or WhatsApp)** even after logging out or clearing app data: Android keeps those entries registered in its system AccountManager while the app is installed. Simply **temporarily uninstall those specific apps** (back up WhatsApp chats first), verify `adb shell dumpsys account | findstr "Account {"` returns blank, run the LockSight installer, and reinstall them from the Play Store right after.
 
 ---
 
@@ -138,7 +139,7 @@ Download **`LockSight-vX.X.X-Full-Installer-Windows.zip`** from [Releases](https
 3. **Automatically whitelists Background Battery Usage** so OEM battery killers don't stop LockSight.
 4. **Best UPI & Banking App Compatibility:** Installs LockSight with the Play Store installer flag (`-i com.android.vending`), allowing apps like Paytm to work seamlessly even with Accessibility ON!
 
-> **Watch your phone screen during `[2/5] Installing LockSight`:** On **OnePlus, Oppo, Realme, Vivo, iQOO, and Xiaomi**, a pop-up will appear on your phone asking to confirm the USB installation — tap **Continue / Install** so the script completes.
+> **Watch your phone screen during `[2/6] Installing LockSight`:** On **OnePlus, Oppo, Realme, Vivo, iQOO, and Xiaomi**, a pop-up will appear on your phone asking to confirm the USB installation — tap **Continue / Install** so the script completes.
 
 #### Option B: Activator-Only ZIP (If You Already Installed `LockSight-vX.X.X-arm64-v8a.apk`)
 Download **`LockSight-vX.X.X-ADB-Activator-Only.zip`**, extract it, connect via USB, and double-click **`Activate-LockSight.bat`**.
@@ -162,7 +163,7 @@ adb shell cmd appops set com.locksight.guard RUN_ANY_IN_BACKGROUND allow
 adb shell am set-standby-bucket com.locksight.guard active
 ```
 
-Once finished, you can turn **`Brand-Specific Required Toggles In developer Options`** back **ON** or **OFF** (the granted permission stays saved!), **unplug your phone, and sign back into all your accounts.**
+Once finished, you can revert your brand-specific Developer Options toggles from Step 3 (e.g., turn "Disable system optimization" back OFF or Samsung "Auto Blocker" back ON — permissions stay saved), **unplug your phone, and sign back into all your accounts.**
 
 #### Option D: No-PC Setup Directly on Android (Using Termux + Wireless Debugging)
 No Windows/Mac/Linux PC? You can complete the full installation directly on your Android 11+ phone over Wi-Fi:
@@ -183,7 +184,7 @@ cp /sdcard/Download/setup-locksight-termux.sh ~ && sed -i 's/\r$//' ~/setup-lock
 3. Open top-right **Menu -> Setup Checklist** and verify Steps 1–8 are green, including:
    - Turning **LockSight ON** in Accessibility.
    - Tapping **Lock VPN Now** (Step 7) so third-party VPNs cannot bypass NextDNS.
-4. **Final Step:** Once everything is verified and working smoothly, tap **Lock ADB Now** (Step 9) to seal USB & Wireless ADB behind the 12h/24h Daylight-only timer.
+4. **Final Step:** Once everything is verified and working smoothly, tap **Lock ADB Now** (Step 9) to seal USB & Wireless ADB behind the 6h/12h Daylight-only timer.
 
 ---
 
@@ -213,7 +214,7 @@ Always tap the **Safe Pay** Quick Settings tile (or enable it inside LockSight) 
 - **If you opened GPay by mistake before turning on Safe Pay** and see the *"Turn off Accessibility / Uninstall / Restart your phone"* screen (usually happens only once after first install):
   1. Turn **ON** Safe Pay (via Quick Settings or inside LockSight).
   2. **Restart your phone** immediately.
-  3. After rebooting, wait **3 minutes** for the Safe Pay timer to finish and auto-restore.
+  3. After rebooting, wait **5 minutes** for the Safe Pay timer to finish and auto-restore.
   4. Turn **ON** Safe Pay again, open GPay, and complete your payment normally.
   *(After this one-time reset, if you ever open GPay without Safe Pay again, just pull down Quick Settings, tap **Safe Pay**, and switch back to GPay.)*
 
@@ -229,7 +230,7 @@ Always tap the **Safe Pay** Quick Settings tile (or enable it inside LockSight) 
 - **First-Time Users:** Always use **Option A (`LockSight-vX.X.X-Full-Installer-Windows.zip`)** for the smoothest setup and best UPI/Banking compatibility.
 - **Existing Users Updating to a New Version (Recommended — Keeps Paytm/UPI Working):** Download **`LockSight-vX.X.X-Updater-Windows.zip`** (the latest `vX.X.X` APK is already included inside!), extract it, unlock your 1-hour Daytime ADB window if ADB is locked, plug in via USB, and double-click **`Update-LockSight.bat`** (no account removal or Device Owner reset needed!).
 - **Quick On-Phone Update:** Open **Menu -> About -> Check for App Updates** to download the APK directly on your phone. All Device Owner policies, NextDNS settings, and OEM Allowlists remain preserved.
-- **Uninstalling / Revoking LockSight Later:** First unlock ADB inside LockSight using the 12h/24h Daylight timer, connect to a PC, and run:
+- **Uninstalling / Revoking LockSight Later:** First unlock ADB inside LockSight using the 6h/12h Daylight timer, connect to a PC, and run:
 ```bash
 adb shell dpm remove-active-admin com.locksight.guard/.AdminReceiver
 adb shell pm revoke com.locksight.guard android.permission.WRITE_SECURE_SETTINGS
