@@ -270,6 +270,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
+        PolicyController.restoreConsumerDefaults(this)
         PolicyController.syncSealStateWithDeviceOwner(this)
         PolicyController.revertToMainDnsIfExpired(this)
         PolicyController.checkAndRelockFullVpn(this)
@@ -1151,7 +1152,7 @@ class MainActivity : AppCompatActivity() {
                 safePayTickerHandler.postDelayed(safePayTickerRunnable, 1000L)
             }
 
-            addView(makeBody("Pauses Accessibility for 5 minutes so UPI/banking apps complete payments cleanly. Browsers stay open on locked NextDNS + Enterprise URLBlocklist while media/social apps pause. Allows 2 sessions per 20 minutes, followed by a 5-minute cooldown."))
+            addView(makeBody("Pauses Accessibility for 5 minutes so UPI and banking apps work smoothly. Browsers, Gallery, Games, Shopping, Music, Editors, Instagram, WhatsApp, and YouTube all stay open while Play Store installs, Telegram, Reddit, X, offline video players, and torrents pause. Allows 2 sessions per 20 minutes, followed by a 5-minute cooldown."))
 
             addView(makeButton(
                 if (cooldownRem > 0L) "Safe Pay Cooling Down..." else "Enter Safe Payment Mode (5-Min Auto-Restore)",
@@ -1265,6 +1266,7 @@ class MainActivity : AppCompatActivity() {
                 startByeDpiInternalSplitter()
             })
             addView(makeButton("Disable Local Packet Fragmentation", "#334155", dpiActive) {
+                PolicyController.setAlwaysOnDpiVpn(this@MainActivity, false)
                 startService(Intent(this@MainActivity, LocalPacketVpnService::class.java).putExtra("mode", "STOP"))
                 prefs.edit().putBoolean("dpi_splitter_active", false).putBoolean("dpi_active", false).commit()
                 PolicyController.sendTimerNotification(
@@ -1273,7 +1275,7 @@ class MainActivity : AppCompatActivity() {
                     "Local SNI packet splitter has been turned off.",
                     1007
                 )
-                toast("Local Packet Fragmentation Stopped.")
+                toast("Local Packet Fragmentation stopped.")
                 renderScreen()
             })
         })
@@ -1281,10 +1283,28 @@ class MainActivity : AppCompatActivity() {
         // --- CARD 5: CREATIVE APPS VPN MODE ---
         rootLayout.addView(makeCard().apply {
             val creativeVpn = prefs.getBoolean("creative_vpn_active", false)
-            addView(makeCardHeader("🎬", "#A855F7", "Creative Apps VPN Mode", if (creativeVpn) "ACTIVE (Browsers Suspended)" else "LOCKED"))
-            addView(makeBody("Unlocks VPN access strictly for verified creative editors (CapCut, VN, InShot, KineMaster, Lightroom, Canva). Automatically suspends all Browsers, Social Media, Messaging & Play Store installs while active so the VPN cannot be misused."))
+            val isVpnLockedNow = PolicyController.isVpnLocked(this@MainActivity)
+            addView(makeCardHeader(
+                "🎬",
+                "#A855F7",
+                "Creative Apps VPN Mode",
+                when {
+                    creativeVpn -> "ACTIVE (Browsers Paused)"
+                    isVpnLockedNow -> "LOCKED"
+                    else -> "VPN Already Open (Lock Full VPN first)"
+                }
+            ))
+            addView(makeBody("Lets you temporarily turn on a VPN for creative apps like CapCut, VN, Lightroom, Canva, or audio editors without waiting on a timer. While active, web browsers, Play Store installs, Telegram, Reddit, X, Discord, and torrent apps stay paused so the open VPN cannot be misused. Your Google apps, calculators, and editors remain untouched."))
 
-            addView(makeButton("Unlock VPN for Creative Editors (Suspends Browsers)", "#8B5CF6", !creativeVpn) {
+            addView(makeButton(
+                when {
+                    creativeVpn -> "Creative VPN Mode Is Active"
+                    !isVpnLockedNow -> "Lock Full VPN First to Use Creative Mode"
+                    else -> "Unlock VPN for Creative Editors (Pauses Browsers)"
+                },
+                "#8B5CF6",
+                isVpnLockedNow && !creativeVpn
+            ) {
                 toast(PolicyController.setCreativeVpnMode(this@MainActivity, true))
                 renderScreen()
             })
@@ -1304,7 +1324,9 @@ class MainActivity : AppCompatActivity() {
             val isCurrentlyUnlocked = activeUntil > now
             val isDaylight = PolicyController.isDaylightWindow()
 
+            val isCreativeActive = prefs.getBoolean("creative_vpn_active", false)
             val subTitle = when {
+                isCreativeActive -> "OPEN VIA CREATIVE VPN MODE (Tap Relock above or below)"
                 isCurrentlyUnlocked -> "UNLOCKED (${(activeUntil - now) / 60000L}m left)"
                 readyAt > now -> "Cooldown: ${(readyAt - now) / 3600000L}h ${((readyAt - now) % 3600000L) / 60000L}m left"
                 isReadyToActivate && isDaylight -> "Ready to Activate (7 AM – 6 PM)"
@@ -2442,7 +2464,7 @@ class MainActivity : AppCompatActivity() {
             addView(makeFeatureRow(
                 "💳", "#10B981",
                 "Safe Pay (Card Icon)",
-                "One-tap 5-minute checkout mode for strict UPI & banking apps. Keeps browsers and shopping apps open on NextDNS + Enterprise URLBlocklist while pausing offline media apps, then auto-restores Accessibility (5-min cooldown after 2 uses in 20m)."
+                "One-tap 5-minute checkout mode for strict UPI and banking apps. Keeps browsers, Gallery, Games, Shopping, Editors, WhatsApp, and YouTube open on NextDNS + Domain Shield while pausing Play Store installs, Telegram, Reddit, X, offline video players, and torrents, then restores Accessibility automatically."
             ))
         })
 
@@ -2476,19 +2498,19 @@ class MainActivity : AppCompatActivity() {
             addView(makeFeatureRow(
                 "🌐", "#1E3A8A",
                 "5. Domain & Keyword Shield (100+ Rules)",
-                "Blocks custom domains and keywords across browsers and social apps via Accessibility auto-back and Device Owner policies—even during Safe Payment Mode."
+                "Blocks custom domains and search keywords across browsers and social apps using Accessibility auto-back and Chrome/Edge/Brave Device Owner policies, staying active even during Safe Payment Mode."
             ))
             addView(makeDivider())
             addView(makeFeatureRow(
                 "🎬", "#A855F7",
                 "6. Sealed Creative VPN & Daylight ADB Vault",
-                "Unlocks VPN strictly for verified editors (CapCut, VN, Lightroom, Canva) while suspending browsers, and locks USB/Wireless ADB & Full VPN behind a 6h/12h Daylight-only (7 AM – 6 PM) timer."
+                "Unlocks VPN for creative editors while pausing only web browsers, Play Store installs, and explicit-capable apps (never touching Google apps, calculators, or editors). Locks USB/Wireless ADB and Full VPN behind a 6h/12h Daylight timer (7 AM - 6 PM)."
             ))
             addView(makeDivider())
             addView(makeFeatureRow(
                 "👥", "#EC4899",
                 "7. Multi-User & System Cloner Vault (Optional)",
-                "Blocks secondary OS spaces (Multiple Users, Guest Mode, System Cloner, Work Profiles & Android Private Space) behind a 6h/12h Daylight unlock timer while keeping Dual WhatsApp and File Private Safe usable."
+                "Blocks secondary OS spaces like Multiple Users, Guest Mode, System Cloner, Work Profiles, and Android Private Space behind a 6h/12h Daylight timer with a 1-hour auto-relock window. OnePlus Private Safe stays completely usable."
             ))
             addView(makeDivider())
             addView(makeFeatureRow(
@@ -2727,8 +2749,8 @@ class MainActivity : AppCompatActivity() {
         val deviceName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
         val androidVer = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
         val appVersionName = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.2.0"
-        } catch (_: Exception) { "1.2.0" }
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.3.0"
+        } catch (_: Exception) { "1.3.0" }
 
         rootLayout.addView(makeSectionLabel("Basic info"))
         rootLayout.addView(makeCard().apply {
@@ -2907,7 +2929,7 @@ class MainActivity : AppCompatActivity() {
         toast("Checking GitHub for updates...")
         Thread {
             try {
-                val installedVer = packageManager.getPackageInfo(packageName, 0).versionName ?: "1.2.0"
+                val installedVer = packageManager.getPackageInfo(packageName, 0).versionName ?: "1.3.0"
                 val defaultReleaseUrl = "https://github.com/Techie-irfu/LockSight/releases/latest"
                 var latestTag = ""
                 var releaseNotes = ""
@@ -3058,10 +3080,10 @@ class MainActivity : AppCompatActivity() {
 
     @Suppress("DEPRECATION")
     private fun startByeDpiInternalSplitter() {
-        if (PolicyController.isDeviceOwner(this)) {
-            val dpm = PolicyController.dpm(this)
-            val admin = PolicyController.admin(this)
-            dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN)
+        // Device Owner path: enables Always-On VPN for LockSight WITHOUT ever clearing DISALLOW_CONFIG_VPN!
+        if (PolicyController.isDeviceOwner(this) && PolicyController.setAlwaysOnDpiVpn(this, true)) {
+            activateDpiServiceAndNotify()
+            return
         }
         val prep: Intent? = VpnService.prepare(this)
         if (prep != null) {
@@ -3078,15 +3100,7 @@ class MainActivity : AppCompatActivity() {
             if (resultCode == RESULT_OK) {
                 activateDpiServiceAndNotify()
             } else {
-                if (PolicyController.isDeviceOwner(this) && PolicyController.isSystemSealed(this) &&
-                    !PolicyController.prefs(this).getBoolean("creative_vpn_active", false)
-                ) {
-                    PolicyController.dpm(this).addUserRestriction(
-                        PolicyController.admin(this),
-                        UserManager.DISALLOW_CONFIG_VPN
-                    )
-                }
-                toast("VPN Permission cancelled.")
+                toast("VPN permission cancelled.")
             }
         }
     }

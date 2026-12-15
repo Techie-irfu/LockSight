@@ -7,6 +7,7 @@ import android.content.Intent
 class AdminReceiver : DeviceAdminReceiver() {
     override fun onEnabled(context: Context, intent: Intent) {
         super.onEnabled(context, intent)
+        PolicyController.restoreConsumerDefaults(context)
         PolicyController.enforceAccessibilityService(context)
     }
 
@@ -14,6 +15,7 @@ class AdminReceiver : DeviceAdminReceiver() {
         super.onReceive(context, intent)
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED -> {
+                PolicyController.restoreConsumerDefaults(context)
                 PolicyController.revertToMainDnsIfExpired(context)
                 PolicyController.checkAndRelockFullVpn(context)
                 PolicyController.checkAndRelockAdb(context)

@@ -1,10 +1,10 @@
 package com.locksight.guard
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
-import android.os.UserManager
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
@@ -16,47 +16,45 @@ class DpiTileService : TileService() {
         refreshTileState()
     }
 
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     override fun onClick() {
         super.onClick()
         val prefs = PolicyController.prefs(this)
         val isActive = prefs.getBoolean("dpi_splitter_active", false) || prefs.getBoolean("dpi_active", false)
 
         if (isActive) {
+            PolicyController.setAlwaysOnDpiVpn(this, false)
             try {
                 startService(Intent(this, LocalPacketVpnService::class.java).putExtra("mode", "STOP"))
             } catch (_: Exception) {}
-            prefs.edit().putBoolean("dpi_splitter_active", false).putBoolean("dpi_active", false).commit()
-            Toast.makeText(this, "LockSight: DPI Splitter Stopped", Toast.LENGTH_SHORT).show()
+            prefs.edit().putBoolean("dpi_splitter_active", false).putBoolean("dpi_active", false).apply()
+            Toast.makeText(this, "LockSight: DPI Splitter stopped", Toast.LENGTH_SHORT).show()
             refreshTileState()
             return
         }
 
-        if (PolicyController.isDeviceOwner(this)) {
+        // Device Owner path: locks Always-On VPN to LockSight without ever unlocking 3rd-party VPNs
+        if (PolicyController.isDeviceOwner(this) && PolicyController.setAlwaysOnDpiVpn(this, true)) {
             try {
-                PolicyController.dpm(this).clearUserRestriction(
-                    PolicyController.admin(this),
-                    UserManager.DISALLOW_CONFIG_VPN
-                )
-            } catch (_: Exception) {}
+                startService(Intent(this, LocalPacketVpnService::class.java).putExtra("mode", "BYEDPI"))
+                prefs.edit().putBoolean("dpi_splitter_active", true).putBoolean("dpi_active", true).apply()
+                Toast.makeText(this, "LockSight: DPI Packet Splitter ON", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+                Toast.makeText(this, "Open LockSight once to start DPI Splitter.", Toast.LENGTH_SHORT).show()
+            }
+            refreshTileState()
+            return
         }
 
-        val prep = try {
-            VpnService.prepare(this)
-        } catch (_: Exception) {
-            null
-        }
-
+        // Fallback when Device Owner is not active yet
+        val prep = try { VpnService.prepare(this) } catch (_: Exception) { null }
         if (prep != null) {
-            // Android 14+ (API 34-37) requires PendingIntent for startActivityAndCollapse!
             val openApp = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 val pending = PendingIntent.getActivity(
-                    this,
-                    201,
-                    openApp,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    this, 201, openApp, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
                 startActivityAndCollapse(pending)
             } else {
@@ -67,7 +65,7 @@ class DpiTileService : TileService() {
         } else {
             try {
                 startService(Intent(this, LocalPacketVpnService::class.java).putExtra("mode", "BYEDPI"))
-                prefs.edit().putBoolean("dpi_splitter_active", true).putBoolean("dpi_active", true).commit()
+                prefs.edit().putBoolean("dpi_splitter_active", true).putBoolean("dpi_active", true).apply()
                 Toast.makeText(this, "LockSight: DPI Packet Splitter ON", Toast.LENGTH_SHORT).show()
             } catch (_: Exception) {
                 Toast.makeText(this, "Open LockSight once to start DPI Splitter.", Toast.LENGTH_SHORT).show()

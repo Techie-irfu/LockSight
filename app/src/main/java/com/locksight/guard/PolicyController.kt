@@ -49,7 +49,7 @@ object PolicyController {
     @Volatile private var cachedEligibleBanks: List<Pair<String, String>>? = null
 
     // Built-in Enterprise URLBlocklist for Chromium-based browsers (Chrome, Edge, Brave, Vivaldi, etc.)
-    // Intentionally excludes clean movie/game piracy sites!
+    // Intentionally excludes clean movie/game piracy sites
     private val DEFAULT_MANAGED_BROWSER_BLOCKLIST = listOf(
         // Mixed-content leak / adult media hosts
         "bunkr.cr", "bunkr.si", "bunkr.sk", "bunkr.pk", "bunkr.ac", "bunkr.cat", "bunkr.fi", "bunkr.ru", "bunkr.ph", "bunkr.black", "bunkr.red",
@@ -65,10 +65,10 @@ object PolicyController {
         // Hentai / Adult boorus
         "hanime.tv", "nhentai.net", "rule34.xxx", "rule34.paheal.net", "e621.net", "gelbooru.com", "danbooru.donmai.us",
         "e-hentai.org", "exhentai.org", "hitomi.la", "hentaihaven.xxx", "xbooru.com",
-        // Explicit sub-paths ONLY on general/pirate sites (keeps clean pages working!)
+        // Explicit sub-paths ONLY on general/pirate sites (keeps clean pages working)
         "1337x.to/xxx", "1337x.st/xxx", "reddit.com/r/nsfw", "reddit.com/r/porn", "reddit.com/r/gonewild",
         "reddit.com/r/realgirls", "reddit.com/r/hentai", "reddit.com/r/rule34",
-        // Search query keyword blocks (enforced on ANY search engine even while Accessibility is OFF!)
+        // Search query keyword blocks (enforced on ANY search engine even while Accessibility is OFF)
         "*?q=porn*", "*?q=xxx*", "*?q=nude*", "*?q=nudes*", "*?q=sex*", "*?q=hentai*", "*?q=erome*",
         "*?q=bunkr*", "*?q=redgifs*", "*?q=coomer*", "*?q=pornhub*", "*?q=xvideos*", "*?q=xnxx*",
         "*?q=onlyfans*", "*?q=rule34*", "*?q=fapello*", "*?q=simpcity*", "*?q=desipapa*"
@@ -91,6 +91,56 @@ object PolicyController {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     fun isDeviceOwner(ctx: Context): Boolean = dpm(ctx).isDeviceOwnerApp(ctx.packageName)
+
+    // --- RESTORE NORMAL CONSUMER FEATURES DISABLED BY ANDROID DEVICE OWNER DEFAULTS ---
+    fun restoreConsumerDefaults(ctx: Context) {
+        if (!isDeviceOwner(ctx)) return
+        val dpm = dpm(ctx)
+        val admin = admin(ctx)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                dpm.setOrganizationName(admin, "LockSight Personal Shield")
+            } catch (_: Exception) {}
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                if (!dpm.isBackupServiceEnabled(admin)) {
+                    dpm.setBackupServiceEnabled(admin, true)
+                }
+            } catch (_: Exception) {}
+        }
+
+        try { dpm.clearUserRestriction(admin, UserManager.DISALLOW_BLUETOOTH_SHARING) } catch (_: Exception) {}
+        if (!prefs(ctx).getBoolean("safe_payment_mode_active", false) &&
+            !prefs(ctx).getBoolean("creative_vpn_active", false)
+        ) {
+            try { dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS) } catch (_: Exception) {}
+        }
+
+        if (!isMultiUserLocked(ctx)) {
+            try { dpm.clearUserRestriction(admin, UserManager.DISALLOW_ADD_MANAGED_PROFILE) } catch (_: Exception) {}
+            if (Build.VERSION.SDK_INT >= 34) {
+                try { dpm.clearUserRestriction(admin, "no_add_clone_profile") } catch (_: Exception) {}
+            }
+        }
+    }
+
+    // --- UNIVERSAL DEVICE OWNER ALWAYS-ON DPI VPN (NEVER CLEARS DISALLOW_CONFIG_VPN) ---
+    fun setAlwaysOnDpiVpn(ctx: Context, enable: Boolean): Boolean {
+        if (!isDeviceOwner(ctx) || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        return try {
+            dpm(ctx).setAlwaysOnVpnPackage(
+                admin(ctx),
+                if (enable) ctx.packageName else null,
+                false
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     fun syncSealStateWithDeviceOwner(ctx: Context) {
         val p = prefs(ctx)
@@ -166,7 +216,7 @@ object PolicyController {
     fun hasWriteSecureSettings(ctx: Context): Boolean =
         ctx.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
 
-    // --- ENTERPRISE MANAGED BROWSER URLBLOCKLIST (DOMAINS + CUSTOM KEYWORDS EVEN DURING SAFE PAY!) ---
+    // --- ENTERPRISE MANAGED BROWSER URLBLOCKLIST (DOMAINS + CUSTOM KEYWORDS EVEN DURING SAFE PAY) ---
     fun getCustomBlockedDomains(ctx: Context): Set<String> =
         prefs(ctx).getStringSet("custom_blocked_domains", emptySet()) ?: emptySet()
 
@@ -181,13 +231,6 @@ object PolicyController {
     fun getTotalManagedBlockRuleCount(ctx: Context): Int =
         DEFAULT_MANAGED_BROWSER_BLOCKLIST.size + getCustomBlockedDomains(ctx).size + getCustomBlockedKeywords(ctx).size
 
-    /**
-     * Unified blocker input:
-     * - Domains (contains '.' without spaces) -> added to BOTH Enterprise Browser URLBlocklist
-     *   AND Accessibility URL Guard.
-     * - Keywords/phrases -> added to BOTH Accessibility Search Guard AND Enterprise Browser
-     *   search-query URLBlocklist (*?q=*kw* & *&q=*kw*) so they stay blocked even during Safe Pay!
-     */
     fun addCustomDomainOrKeyword(ctx: Context, rawInput: String): String {
         val cleaned = rawInput.trim().lowercase()
             .removePrefix("https://")
@@ -227,7 +270,6 @@ object PolicyController {
         if (!isDeviceOwner(ctx)) return 0
         val appCtx = ctx.applicationContext
 
-        // Convert custom keywords into Chromium search-query wildcard rules so they block even when Accessibility is OFF!
         val customKeywordPatterns = getCustomBlockedKeywords(appCtx).flatMap { kw ->
             val wildcardKw = kw.trim().lowercase().replace(Regex("\\s+"), "*")
             if (wildcardKw.length >= 3) {
@@ -597,57 +639,127 @@ object PolicyController {
         return "6-Hour Cooldown started for Level $targetLevel. You will receive a notification when ready."
     }
 
-    // --- 6A. SEALED CREATIVE APPS VPN MODE ---
+    // --- 6A. SEALED CREATIVE APPS VPN MODE (TRUE BROWSERS + LOOPHOLE APPS ONLY) ---
     fun setCreativeVpnMode(ctx: Context, enable: Boolean): String {
         if (!isDeviceOwner(ctx)) return "Requires Device Owner mode."
         val appCtx = ctx.applicationContext
         val dpm = dpm(appCtx)
         val admin = admin(appCtx)
+        val p = prefs(appCtx)
 
         return if (enable) {
+            val wasLocked = isVpnLocked(appCtx)
+            if (!wasLocked) {
+                return "VPN is already unlocked. Lock Full VPN first before using Creative VPN Mode."
+            }
+
+            if (p.getBoolean("dpi_splitter_active", false) || p.getBoolean("dpi_active", false)) {
+                setAlwaysOnDpiVpn(appCtx, false)
+                try {
+                    appCtx.startService(Intent(appCtx, LocalPacketVpnService::class.java).putExtra("mode", "STOP"))
+                } catch (_: Exception) {}
+            }
+
+            // Apply OS restriction changes synchronously so UI cards reflect the exact state right away
+            try {
+                dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN)
+            } catch (_: Exception) {}
+
+            p.edit()
+                .putBoolean("creative_vpn_was_locked", true)
+                .putBoolean("creative_vpn_active", true)
+                .commit()
+
             Thread {
                 try {
+                    refreshCachedBrowsers(appCtx)
                     val appsToSuspend = getAllRiskyAppsForVpnSuspension(appCtx)
+                    p.edit().putStringSet("suspended_creative_vpn_pkgs", appsToSuspend.toSet()).apply()
                     dpm.setPackagesSuspended(admin, appsToSuspend, true)
-                    dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
-                    dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN)
                 } catch (_: Exception) {}
             }.start()
-            prefs(appCtx).edit().putBoolean("creative_vpn_active", true).commit()
-            "Creative VPN Mode ON! Editors can use VPN. All Browsers, Social Apps & Play Store Installs are suspended."
+
+            "Creative VPN Mode ON! Browsers and loophole apps are paused so your editor VPN can run safely."
         } else {
+            val shouldRelock = p.getBoolean("creative_vpn_was_locked", true)
+            try {
+                if (shouldRelock) {
+                    dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN)
+                }
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
+            } catch (_: Exception) {}
+
+            val savedSuspended = p.getStringSet("suspended_creative_vpn_pkgs", emptySet()) ?: emptySet()
+            p.edit()
+                .putBoolean("creative_vpn_active", false)
+                .putBoolean("creative_vpn_was_locked", false)
+                .remove("suspended_creative_vpn_pkgs")
+                .commit()
+
             Thread {
                 try {
-                    val appsToSuspend = getAllRiskyAppsForVpnSuspension(appCtx)
-                    dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN)
-                    dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
-                    dpm.setPackagesSuspended(admin, appsToSuspend, false)
+                    val toRestore = (savedSuspended + getAllRiskyAppsForVpnSuspension(appCtx).toSet()).toTypedArray()
+                    dpm.setPackagesSuspended(admin, toRestore, false)
                 } catch (_: Exception) {}
             }.start()
-            prefs(appCtx).edit().putBoolean("creative_vpn_active", false).commit()
-            "Creative VPN Mode Relocked! All Browsers & Apps are restored."
+
+            "Creative VPN Mode closed! VPN is relocked and all browsers are restored."
         }
     }
 
     private fun getAllRiskyAppsForVpnSuspension(ctx: Context): Array<String> {
         val pm = ctx.packageManager
-        val browsers = getCachedBrowserPackages(ctx)
-        val verifiedEditors = setOf(
+        val detectedBrowsers = getCachedBrowserPackages(ctx)
+        val dynamicTorrents = getDynamicTorrentClients(ctx)
+
+        val safeNeverSuspend = setOf(
+            ctx.packageName, "com.android.settings",
             "com.lemon.lvoverseas", "com.frontrow.vlog", "com.camerasideas.instashot",
-            "com.nexstreaming.app.kinemasterfree", "com.adobe.lrmobile", "com.canva.editor"
+            "com.nexstreaming.app.kinemasterfree", "com.adobe.lrmobile", "com.canva.editor",
+            "com.instagram.barcelona", "com.instagram.android", "com.instagram.basel",
+            "com.whatsapp", "com.whatsapp.w4b", "com.google.android.youtube",
+            "com.google.android.apps.chromecast.app", "com.google.android.apps.docs",
+            "com.google.android.apps.docs.editors.docs", "com.google.android.apps.docs.editors.sheets",
+            "com.google.android.apps.docs.editors.slides", "com.google.android.apps.authenticator2",
+            "com.oneplus.calculator", "com.coloros.calculator", "com.google.android.calculator",
+            "com.oneplus.backuprestore", "com.coloros.backuprestore", "com.heytap.themestore",
+            "ru.tech.imageresizershrinker", "com.termux"
         )
-        val riskyKeywords = listOf(
-            "browser", "opera", "chrome", "firefox", "brave", "ucmobile", "tor", "duckduckgo",
-            "telegram", "reddit", "twitter", "instagram", "facebook", "discord", "threads",
-            "torrent", "torrdroid", "flud", "libre", "moviebox", "hdobox", "beetv", "teatv"
+
+        val exactVpnRiskPackages = setOf(
+            "com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.chrome.canary",
+            "com.microsoft.emmx", "com.microsoft.emmx.beta",
+            "com.brave.browser", "com.brave.browser_beta", "com.brave.browser_nightly",
+            "org.mozilla.firefox", "org.mozilla.firefox_beta", "org.mozilla.fenix", "org.mozilla.focus",
+            "com.opera.browser", "com.opera.mini.native", "com.opera.gx", "com.opera.touch",
+            "com.vivaldi.browser", "com.duckduckgo.mobile.android", "com.sec.android.app.sbrowser",
+            "com.ucmobile.intl", "com.kiwibrowser.browser", "org.cromite.cromite", "mark.via.gp",
+            "com.heytap.browser", "com.coloros.browser", "com.mi.globalbrowser", "com.vivo.browser",
+            "org.torproject.torbrowser", "org.torproject.torbrowser_alpha",
+            "org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram",
+            "org.telegram.plus", "tw.nekomimi.nekogram", "nekox.messenger", "com.nicegram",
+            "uz.unnarsx.cherrygram", "org.vidogram.messenger",
+            "com.reddit.frontpage", "com.rubenmayayo.reddit", "ml.docilealligator.infinityforreddit",
+            "com.laurencedawson.reddit_sync", "com.andrewshu.android.reddit",
+            "com.twitter.android", "com.discord", "com.tumblr",
+            "com.delphicoder.flud", "com.utorrent.client", "com.bittorrent.client",
+            "org.proninyaroslav.libretorrent", "intelligems.torrdroid", "com.biglybt.android.client"
         )
+
+        val safeLoopholeTokens = listOf(
+            "torproject", "torrent", "torrdroid", "moviebox", "hdobox", "beetv", "teatv", "netmirror", "stremio"
+        )
+
         return pm.getInstalledApplications(0)
             .map { it.packageName }
             .filter { pkg ->
-                pkg != ctx.packageName &&
-                        pkg != "com.android.settings" &&
-                        !verifiedEditors.contains(pkg) &&
-                        (browsers.contains(pkg) || riskyKeywords.any { pkg.lowercase().contains(it) })
+                val lower = pkg.lowercase()
+                !safeNeverSuspend.contains(pkg) &&
+                        (detectedBrowsers.contains(pkg) ||
+                                exactVpnRiskPackages.contains(lower) ||
+                                dynamicTorrents.contains(pkg) ||
+                                safeLoopholeTokens.any { lower.contains(it) })
             }
             .toTypedArray()
     }
@@ -671,7 +783,6 @@ object PolicyController {
                 return String.format("Safe Pay Cooldown: Wait %02d:%02d before next session.", cm, cs)
             }
 
-            // Track 2 uses within 20 minutes; flag 2nd use to trigger 5-min cooldown when it ends
             val use1 = p.getLong("safe_pay_use_1_at", 0L)
             val triggerCooldownOnExit: Boolean
             if (use1 == 0L || (now - use1) > SAFE_PAY_WINDOW_MS) {
@@ -692,8 +803,10 @@ object PolicyController {
             if (isDeviceOwner(appCtx)) {
                 Thread {
                     try {
+                        refreshCachedBrowsers(appCtx)
                         applyManagedBrowserBlocklist(appCtx)
                         val appsToSuspend = getAllRiskyAppsForPaymentSuspension(appCtx)
+                        p.edit().putStringSet("suspended_safe_pay_pkgs", appsToSuspend.toSet()).apply()
                         dpm(appCtx).setPackagesSuspended(admin(appCtx), appsToSuspend, true)
                         dpm(appCtx).addUserRestriction(admin(appCtx), UserManager.DISALLOW_INSTALL_APPS)
                     } catch (_: Exception) {}
@@ -714,7 +827,7 @@ object PolicyController {
             timerHandler.postDelayed(autoRestore, SAFE_PAY_DURATION_MS + 500L)
 
             if (triggerCooldownOnExit) {
-                "Safe Pay ON (5m — 2nd use). A 5-minute cooldown will apply after this payment."
+                "Safe Pay ON (5m - 2nd use). A 5-minute cooldown will apply after this payment."
             } else {
                 "Safe Pay ON (5m)! Browsers, YouTube & Shopping stay open on NextDNS + Domain Shield."
             }
@@ -910,11 +1023,14 @@ object PolicyController {
         val p = prefs(appCtx)
         if (!p.getBoolean("safe_payment_mode_active", false)) return
 
+        val savedSuspended = p.getStringSet("suspended_safe_pay_pkgs", emptySet()) ?: emptySet()
         if (isDeviceOwner(appCtx)) {
             Thread {
                 try {
-                    val appsToUnsuspend = getAllRiskyAppsForPaymentSuspension(appCtx)
-                    dpm(appCtx).clearUserRestriction(admin(appCtx), UserManager.DISALLOW_INSTALL_APPS)
+                    val appsToUnsuspend = (savedSuspended + getAllRiskyAppsForPaymentSuspension(appCtx).toSet()).toTypedArray()
+                    if (!p.getBoolean("creative_vpn_active", false)) {
+                        dpm(appCtx).clearUserRestriction(admin(appCtx), UserManager.DISALLOW_INSTALL_APPS)
+                    }
                     dpm(appCtx).setPackagesSuspended(admin(appCtx), appsToUnsuspend, false)
                 } catch (_: Exception) {}
             }.start()
@@ -923,8 +1039,8 @@ object PolicyController {
         val editor = p.edit()
             .putBoolean("safe_payment_mode_active", false)
             .putLong("safe_pay_until", 0L)
+            .remove("suspended_safe_pay_pkgs")
 
-        // Start 5-minute anti-abuse cooldown after the 2nd use within 20 minutes
         if (p.getBoolean("safe_pay_cooldown_pending", false)) {
             editor.putLong("safe_pay_cooldown_until", System.currentTimeMillis() + SAFE_PAY_COOLDOWN_MS)
             editor.putBoolean("safe_pay_cooldown_pending", false)
@@ -936,26 +1052,44 @@ object PolicyController {
     private fun getAllRiskyAppsForPaymentSuspension(ctx: Context): Array<String> {
         val pm = ctx.packageManager
         val browsers = getCachedBrowserPackages(ctx)
-        // Suspends only true loophole apps (encrypted social/media, local video players, torrents, Tor).
-        // YouTube, WhatsApp, shopping apps, payment apps & normal browsers stay 100% open!
-        val nonBrowserMediaKeywords = listOf(
-            "telegram", "reddit", "twitter", "instagram", "facebook", "discord", "threads",
-            "gallery", "photos", "vlc", "mxtech", "video", "player", "torrent", "torrdroid", "flud",
-            "moviebox", "hdobox", "beetv", "teatv", "netmirror", "substack", "upscrolled", "torproject"
+        val dynamicPlayers = getDynamicOfflineVideoPlayers(ctx)
+        val dynamicTorrents = getDynamicTorrentClients(ctx)
+
+        val exactLoopholePackages = setOf(
+            "org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram",
+            "org.telegram.plus", "tw.nekomimi.nekogram", "nekox.messenger", "com.nicegram",
+            "uz.unnarsx.cherrygram", "org.vidogram.messenger",
+            "com.reddit.frontpage", "com.rubenmayayo.reddit", "ml.docilealligator.infinityforreddit",
+            "com.laurencedawson.reddit_sync", "com.andrewshu.android.reddit",
+            "com.twitter.android", "com.discord", "com.tumblr",
+            "org.videolan.vlc", "com.mxtech.videoplayer.ad", "com.mxtech.videoplayer.pro",
+            "com.brouken.player", "org.courville.nova", "is.xyz.mpv", "com.kmplayer",
+            "video.player.videoplayer", "com.playit.videoplayer", "dev.anilbeesetti.nextplayer",
+            "com.bsplayer.bspandroid.free", "com.coloros.video", "com.heytap.video", "com.oplus.video",
+            "com.miui.videoplayer", "com.samsung.android.video", "com.vivo.video",
+            "org.torproject.torbrowser", "org.torproject.torbrowser_alpha",
+            "com.delphicoder.flud", "com.utorrent.client", "com.bittorrent.client",
+            "org.proninyaroslav.libretorrent", "intelligems.torrdroid", "com.biglybt.android.client"
         )
+        val loopholeTokens = listOf(
+            "torproject", "torrent", "torrdroid", "moviebox", "hdobox", "beetv", "teatv", "netmirror", "stremio"
+        )
+
         return pm.getInstalledApplications(0)
             .map { it.packageName }
             .filter { pkg ->
+                val lower = pkg.lowercase()
                 pkg != ctx.packageName &&
                         pkg != "com.android.settings" &&
-                        !pkg.lowercase().contains("youtube") &&
-                        (pkg.lowercase().contains("torproject") ||
-                                (!browsers.contains(pkg) && nonBrowserMediaKeywords.any { pkg.lowercase().contains(it) }))
+                        (exactLoopholePackages.contains(lower) ||
+                                dynamicPlayers.contains(pkg) ||
+                                dynamicTorrents.contains(pkg) ||
+                                (!browsers.contains(pkg) && loopholeTokens.any { lower.contains(it) }))
             }
             .toTypedArray()
     }
 
-    // --- 7. FULL SYSTEM VPN ACCESS (6H / 12H DAYLIGHT TIMERS — PROPERLY CANCELLABLE!) ---
+    // --- 7. FULL SYSTEM VPN ACCESS (6H / 12H DAYLIGHT TIMERS) ---
     fun startFullVpnCountdown(ctx: Context, hours: Int, onUpdate: () -> Unit) {
         val appCtx = ctx.applicationContext
         val readyAt = System.currentTimeMillis() + (hours * 3600 * 1000L)
@@ -971,7 +1105,7 @@ object PolicyController {
                 sendTimerNotification(
                     appCtx,
                     "Full VPN Access Ready",
-                    "Your $hours-hour VPN countdown is complete. Activate during Daylight (7 AM – 6 PM).",
+                    "Your $hours-hour VPN countdown is complete. Activate during Daylight (7 AM - 6 PM).",
                     1003
                 )
                 onUpdate()
@@ -995,11 +1129,16 @@ object PolicyController {
         val now = System.currentTimeMillis()
         val readyAt = prefs(appCtx).getLong("full_vpn_ready_at", 0L)
         if (readyAt == 0L || now < readyAt) return "Countdown has not finished yet."
-        if (!isDaylightWindow()) return "Blocked: Full VPN can only be activated in Daylight (7:00 AM – 6:00 PM)."
+        if (!isDaylightWindow()) return "Blocked: Full VPN can only be activated in Daylight (7:00 AM - 6:00 PM)."
 
         fullVpnCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
         fullVpnCountdownRunnable = null
         fullVpnWindowRunnable?.let { timerHandler.removeCallbacks(it) }
+
+        if (prefs(appCtx).getBoolean("dpi_splitter_active", false) || prefs(appCtx).getBoolean("dpi_active", false)) {
+            setAlwaysOnDpiVpn(appCtx, false)
+            try { appCtx.startService(Intent(appCtx, LocalPacketVpnService::class.java).putExtra("mode", "STOP")) } catch (_: Exception) {}
+        }
 
         dpm(appCtx).clearUserRestriction(admin(appCtx), UserManager.DISALLOW_CONFIG_VPN)
         val lockAt = now + (minutes * 60 * 1000L)
@@ -1031,13 +1170,21 @@ object PolicyController {
 
     fun lockFullVpnNow(ctx: Context): String {
         if (!isDeviceOwner(ctx)) return "Requires Device Owner mode."
+        val appCtx = ctx.applicationContext
+        val p = prefs(appCtx)
+
         fullVpnCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
         fullVpnCountdownRunnable = null
         fullVpnWindowRunnable?.let { timerHandler.removeCallbacks(it) }
         fullVpnWindowRunnable = null
 
-        dpm(ctx).addUserRestriction(admin(ctx), UserManager.DISALLOW_CONFIG_VPN)
-        prefs(ctx).edit()
+        // If Creative VPN Mode was active, cleanly restore browsers too so nothing stays suspended
+        if (p.getBoolean("creative_vpn_active", false)) {
+            setCreativeVpnMode(appCtx, false)
+        }
+
+        dpm(appCtx).addUserRestriction(admin(appCtx), UserManager.DISALLOW_CONFIG_VPN)
+        p.edit()
             .putLong("full_vpn_active_until", 0L)
             .putLong("full_vpn_ready_at", 0L)
             .putInt("full_vpn_countdown_hours", 0)
@@ -1057,7 +1204,7 @@ object PolicyController {
         }
     }
 
-    // --- 8A. SEPARATE ADB & DEVELOPER OPTIONS LOCK (6H / 12H DAYLIGHT TIMERS — PROPERLY CANCELLABLE!) ---
+    // --- 8A. SEPARATE ADB & DEVELOPER OPTIONS LOCK (6H / 12H DAYLIGHT TIMERS) ---
     fun isDaylightWindow(): Boolean {
         val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         return hour in 7..17
@@ -1102,7 +1249,7 @@ object PolicyController {
         val readyAt = prefs(appCtx).getLong("adb_ready_at", 0L)
         val now = System.currentTimeMillis()
         if (readyAt == 0L || now < readyAt) return "Countdown not finished yet."
-        if (!isDaylightWindow()) return "Blocked: ADB can only be unlocked in daylight (7:00 AM – 6:00 PM)."
+        if (!isDaylightWindow()) return "Blocked: ADB can only be unlocked in daylight (7:00 AM - 6:00 PM)."
 
         adbCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
         adbCountdownRunnable = null
@@ -1244,7 +1391,7 @@ object PolicyController {
                 sendTimerNotification(
                     appCtx,
                     "Multi-User / Cloner Unlock Ready",
-                    "Your $hours-hour countdown finished. Activate your 1-hour window during Daylight (7 AM – 6 PM).",
+                    "Your $hours-hour countdown finished. Activate your 1-hour window during Daylight (7 AM - 6 PM).",
                     1013
                 )
                 onUpdate()
@@ -1271,7 +1418,7 @@ object PolicyController {
         val readyAt = prefs(appCtx).getLong("multi_user_ready_at", 0L)
         val now = System.currentTimeMillis()
         if (readyAt == 0L || now < readyAt) return "Countdown not finished yet."
-        if (!isDaylightWindow()) return "Blocked: Can only be unlocked in Daylight (7:00 AM – 6:00 PM)."
+        if (!isDaylightWindow()) return "Blocked: Can only be unlocked in Daylight (7:00 AM - 6:00 PM)."
 
         multiUserCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
         multiUserCountdownRunnable = null
@@ -1349,16 +1496,199 @@ object PolicyController {
         }, minutes * 60 * 1000L)
     }
 
-    // --- 10. FAST IN-MEMORY CACHES & EXPANDED GAMES / BANKING LISTS ---
+    // --- 10. INTELLIGENT DYNAMIC CATEGORY DETECTORS & APP CACHES ---
     fun refreshCachedBrowsers(ctx: Context): Set<String> {
         return try {
             val pm = ctx.packageManager
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.example.com"))
-            intent.addCategory(Intent.CATEGORY_BROWSABLE)
-            val resolves = pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
-            val set = resolves.map { it.activityInfo.packageName }.toSet()
-            cachedBrowsers = set
-            set
+            // 1. Official Android browser category (excludes Image Toolbox, Flash.co, Seal, etc.)
+            val appBrowserIntent = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_APP_BROWSER)
+            }
+            val officialBrowsers = pm.queryIntentActivities(appBrowserIntent, PackageManager.MATCH_ALL)
+                .map { it.activityInfo.packageName }
+                .toSet()
+
+            // 2. Fallback: must handle http + https + text/html (real web browsers only)
+            val httpHandlers = pm.queryIntentActivities(
+                Intent(Intent.ACTION_VIEW, Uri.parse("http://locksight-check.invalid")).addCategory(Intent.CATEGORY_BROWSABLE),
+                PackageManager.MATCH_ALL
+            ).map { it.activityInfo.packageName }.toSet()
+
+            val httpsHandlers = pm.queryIntentActivities(
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://locksight-check.invalid")).addCategory(Intent.CATEGORY_BROWSABLE),
+                PackageManager.MATCH_ALL
+            ).map { it.activityInfo.packageName }.toSet()
+
+            val htmlHandlers = pm.queryIntentActivities(
+                Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///test.html"), "text/html"),
+                PackageManager.MATCH_ALL
+            ).map { it.activityInfo.packageName }.toSet()
+
+            val fallbackBrowsers = httpHandlers.intersect(httpsHandlers).intersect(htmlHandlers).filter { pkg ->
+                try {
+                    val info = pm.getApplicationInfo(pkg, 0)
+                    val nonBrowserCat = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (
+                            info.category == ApplicationInfo.CATEGORY_AUDIO ||
+                                    info.category == ApplicationInfo.CATEGORY_IMAGE ||
+                                    info.category == ApplicationInfo.CATEGORY_GAME ||
+                                    info.category == ApplicationInfo.CATEGORY_PRODUCTIVITY ||
+                                    info.category == ApplicationInfo.CATEGORY_SOCIAL
+                            )
+                    val lower = pkg.lowercase()
+                    !nonBrowserCat &&
+                            !lower.contains("imageresizer") &&
+                            !lower.contains("termux") &&
+                            !lower.contains("flashmonk") &&
+                            !lower.contains("mediainfo")
+                } catch (_: Exception) {
+                    false
+                }
+            }.toSet()
+
+            val combined = officialBrowsers + fallbackBrowsers
+            cachedBrowsers = combined
+            combined
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    /**
+     * Dynamically detects ALL dedicated offline video players (VLC, Just Player, MX, MPV, Nova, etc.)
+     * while automatically excluding audio players (Poweramp, Musicolet), image tools (Image Toolbox),
+     * metadata inspectors (MediaInfo), and wildcard tools (Termux).
+     */
+    fun getDynamicOfflineVideoPlayers(ctx: Context): Set<String> {
+        return try {
+            val pm = ctx.packageManager
+            val mp4Intent = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///test.mp4"), "video/mp4")
+            val mkvIntent = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///test.mkv"), "video/x-matroska")
+            val webmIntent = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///test.webm"), "video/webm")
+
+            val videoCandidates = (
+                    pm.queryIntentActivities(mp4Intent, PackageManager.MATCH_ALL) +
+                            pm.queryIntentActivities(mkvIntent, PackageManager.MATCH_ALL) +
+                            pm.queryIntentActivities(webmIntent, PackageManager.MATCH_ALL)
+                    ).map { it.activityInfo.packageName }.toSet()
+
+            // Apps that handle text/plain (Termux, file managers, code editors) or image/jpeg (Image Toolbox, MediaInfo, Galleries)
+            val textHandlers = pm.queryIntentActivities(
+                Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///test.txt"), "text/plain"),
+                PackageManager.MATCH_ALL
+            ).map { it.activityInfo.packageName }.toSet()
+
+            val imageHandlers = pm.queryIntentActivities(
+                Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///test.jpg"), "image/jpeg"),
+                PackageManager.MATCH_ALL
+            ).map { it.activityInfo.packageName }.toSet()
+
+            val browsers = getCachedBrowserPackages(ctx)
+            val safeKeepTokens = listOf(
+                "audio", "music", "poweramp", "musicolet", "mediainfo", "termux", "imageresizer",
+                "toolbox", "gallery", "photos", "camera", "files", "filemanager", "documentsui",
+                "myfiles", "zarchiver", "capcut", "lvoverseas", "frontrow.vlog", "inshot",
+                "kinemaster", "lightroom", "canva", "filmora", "lumafusion", "snapseed",
+                "instagram", "whatsapp", "youtube", "drive", "docs", "dropbox", "onedrive",
+                "telegram", "chrome", "android.settings", "seal", "ytdlnis"
+            )
+
+            videoCandidates.filter { pkg ->
+                val lower = pkg.lowercase()
+                if (pkg == ctx.packageName ||
+                    browsers.contains(pkg) ||
+                    textHandlers.contains(pkg) ||
+                    imageHandlers.contains(pkg) ||
+                    safeKeepTokens.any { lower.contains(it) }
+                ) {
+                    return@filter false
+                }
+
+                // Exclude official Android Audio, Image, Game, Productivity, Maps, News, and Social categories
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val cat = pm.getApplicationInfo(pkg, 0).category
+                        if (cat == ApplicationInfo.CATEGORY_AUDIO ||
+                            cat == ApplicationInfo.CATEGORY_IMAGE ||
+                            cat == ApplicationInfo.CATEGORY_GAME ||
+                            cat == ApplicationInfo.CATEGORY_PRODUCTIVITY ||
+                            cat == ApplicationInfo.CATEGORY_MAPS ||
+                            cat == ApplicationInfo.CATEGORY_NEWS ||
+                            cat == ApplicationInfo.CATEGORY_SOCIAL
+                        ) {
+                            return@filter false
+                        }
+                    }
+                } catch (_: Exception) {}
+
+                true
+            }.toSet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    /** Dynamically detects ALL installed torrent apps without catching wildcard file/image tools like Image Toolbox. */
+    fun getDynamicTorrentClients(ctx: Context): Set<String> {
+        return try {
+            val pm = ctx.packageManager
+            // 1. Every real Android torrent client declares magnet: links (file/image tools never do)
+            val magnetIntent = Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+            )
+            val magnetApps = pm.queryIntentActivities(magnetIntent, PackageManager.MATCH_ALL)
+                .map { it.activityInfo.packageName }
+                .toSet()
+
+            // 2. For .torrent files, strip out generic wildcard apps that also handle text/plain or image/jpeg
+            val torrentFileIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Uri.parse("file:///test.torrent"), "application/x-bittorrent")
+            }
+            val torrentFileApps = pm.queryIntentActivities(torrentFileIntent, PackageManager.MATCH_ALL)
+                .map { it.activityInfo.packageName }
+                .toSet()
+
+            val imageOrTextHandlers = (
+                    pm.queryIntentActivities(
+                        Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///test.jpg"), "image/jpeg"),
+                        PackageManager.MATCH_ALL
+                    ) + pm.queryIntentActivities(
+                        Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///test.txt"), "text/plain"),
+                        PackageManager.MATCH_ALL
+                    )
+                    ).map { it.activityInfo.packageName }.toSet()
+
+            val safeTokens = listOf(
+                "imageresizer", "toolbox", "termux", "files", "filemanager", "documentsui",
+                "zarchiver", "gallery", "photos", "music", "audio", "poweramp", "musicolet", "mediainfo"
+            )
+
+            val verifiedTorrentFiles = torrentFileApps.filter { pkg ->
+                val lower = pkg.lowercase()
+                if (pkg == ctx.packageName ||
+                    imageOrTextHandlers.contains(pkg) ||
+                    safeTokens.any { lower.contains(it) }
+                ) {
+                    return@filter false
+                }
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val cat = pm.getApplicationInfo(pkg, 0).category
+                        if (cat == ApplicationInfo.CATEGORY_IMAGE ||
+                            cat == ApplicationInfo.CATEGORY_AUDIO ||
+                            cat == ApplicationInfo.CATEGORY_GAME ||
+                            cat == ApplicationInfo.CATEGORY_PRODUCTIVITY ||
+                            cat == ApplicationInfo.CATEGORY_MAPS ||
+                            cat == ApplicationInfo.CATEGORY_NEWS
+                        ) {
+                            return@filter false
+                        }
+                    }
+                } catch (_: Exception) {}
+                true
+            }.toSet()
+
+            (magnetApps + verifiedTorrentFiles) - ctx.packageName
         } catch (_: Exception) {
             emptySet()
         }

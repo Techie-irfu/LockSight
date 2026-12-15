@@ -85,7 +85,7 @@ class NsfwAiScanner(context: Context) {
             synchronized(diagLock) {
                 diagEntries.clear()
                 val started = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
-                diagEntries.addLast("=== LockSight v1.2.0 AI Spatial Diagnostic Trace (${seconds}s) ===")
+                diagEntries.addLast("=== LockSight v1.3.0 AI Spatial Diagnostic Trace (${seconds}s) ===")
                 diagEntries.addLast("Started: $started | Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
                 diagEntries.addLast("Format: CLASS=score%@(centerX%,centerY%,width%xheight%) | scrSkin=full-frame skin% | ctrSkin=center-zone skin%")
             }
@@ -170,6 +170,12 @@ class NsfwAiScanner(context: Context) {
         val isMultiCue: Boolean = false
     )
 
+    private data class CoreColorStats(
+        val skinRatio: Float,
+        val whiteOrGreyRatio: Float,
+        val amberObjectRatio: Float
+    )
+
     private data class PassOutcome(
         val winningBox: Box?,
         val rawSummary: String,
@@ -232,7 +238,6 @@ class NsfwAiScanner(context: Context) {
             return lastFrameResult.copy(blocked = false, needsFastRecheck = false)
         }
 
-        // Aspect-preserving dual crops for BOTH Portrait (vertical split) AND Landscape (horizontal split)!
         val cropRegions = mutableListOf<Rect>()
         when {
             h > (w * 1.30f).toInt() -> {
@@ -299,11 +304,12 @@ class NsfwAiScanner(context: Context) {
             val className = LABELS[cls].replace("_", " ")
             val isExplicitHit = EXPOSED_LEVEL1_CLASSES.contains(cls) || winningBox.isMultiCue
 
-            // Multi-Cue hits NEVER trigger on 1 frame (always require 2-hit verification to keep reels false-positive free!)
+            // Multi-Cue hits NEVER instant-fire; BUTTOCKS_EXPOSED requires >= 0.92f for 1-frame instant
             val isInstant = !winningBox.isMultiCue && when (cls) {
                 4, 6 -> score >= 0.74f
                 14 -> score >= 0.88f
-                3, 2 -> score >= 0.85f
+                3 -> score >= 0.85f
+                2 -> score >= 0.92f
                 else -> false
             }
 
@@ -537,6 +543,8 @@ class NsfwAiScanner(context: Context) {
 
         val allFaceBoxes = femaleFaceBoxes + maleFaceBoxes
         val notes = if (collectDiag) mutableListOf<String>() else null
+        val hasSecondaryExplicitCue = maxClassScores[4] >= 0.18f || maxClassScores[14] >= 0.18f ||
+                maxClassScores[6] >= 0.18f || maxClassScores[3] >= 0.25f
 
         fun verifyBoxSafety(box: Box): Boolean {
             val shortName = SHORT_LABELS[box.classId]
@@ -576,11 +584,17 @@ class NsfwAiScanner(context: Context) {
                 }
             }
 
-            val (innerSkinRatio, whiteOrGreyRatio) = computeInnerCoreSkinAndWhiteRatios(box)
+            val stats = computeInnerCoreColorStats(box)
             if ((box.classId == 3 || box.classId == 2 || box.classId == 16) &&
-                whiteOrGreyRatio >= 0.34f && box.score < 0.91f
+                stats.whiteOrGreyRatio >= 0.34f && box.score < 0.91f
             ) {
-                notes?.add("SKIP_WHITE_OBJ($shortName:${(box.score * 100).toInt()}%,wht=${(whiteOrGreyRatio * 100).toInt()}%,skin=${(innerSkinRatio * 100).toInt()}%)")
+                notes?.add("SKIP_WHITE_OBJ($shortName:${(box.score * 100).toInt()}%,wht=${(stats.whiteOrGreyRatio * 100).toInt()}%,skin=${(stats.skinRatio * 100).toInt()}%)")
+                return false
+            }
+
+            // Reject brown eggs / peaches / oranges / bread rolls triggering standalone BUTTOCKS_EXPOSED
+            if (box.classId == 2 && !hasSecondaryExplicitCue && box.score < 0.92f && stats.amberObjectRatio >= 0.38f) {
+                notes?.add("SKIP_AMBER_OBJ($shortName:${(box.score * 100).toInt()}%,amb=${(stats.amberObjectRatio * 100).toInt()}%,skin=${(stats.skinRatio * 100).toInt()}%)")
                 return false
             }
 
@@ -590,14 +604,14 @@ class NsfwAiScanner(context: Context) {
                     box.isMultiCue -> 0.28f
                     else -> 0.24f
                 }
-                if (innerSkinRatio < minSkin) {
-                    notes?.add("SKIP_SKIN($shortName:${(box.score * 100).toInt()}%,skin=${(innerSkinRatio * 100).toInt()}%,wht=${(whiteOrGreyRatio * 100).toInt()}%)")
+                if (stats.skinRatio < minSkin) {
+                    notes?.add("SKIP_SKIN($shortName:${(box.score * 100).toInt()}%,skin=${(stats.skinRatio * 100).toInt()}%,wht=${(stats.whiteOrGreyRatio * 100).toInt()}%)")
                     return false
                 }
             }
 
             val tag = if (box.isMultiCue) "PASS_FUSION" else "PASS"
-            val passNote = "$tag($shortName:${(box.score * 100).toInt()}% ${bw}x${bh} skin=${(innerSkinRatio * 100).toInt()}% wht=${(whiteOrGreyRatio * 100).toInt()}% sh=${"%.1f".format(innerSharp)})"
+            val passNote = "$tag($shortName:${(box.score * 100).toInt()}% ${bw}x${bh} skin=${(stats.skinRatio * 100).toInt()}% wht=${(stats.whiteOrGreyRatio * 100).toInt()}% amb=${(stats.amberObjectRatio * 100).toInt()}% sh=${"%.1f".format(innerSharp)})"
             notes?.add(passNote)
             Log.d(TAG, passNote)
             return true
@@ -624,15 +638,12 @@ class NsfwAiScanner(context: Context) {
         val faceF = maxClassScores[1]
 
         val fusionCandidate: Box? = when {
-            // Cue A: Exposed Female Genitalia + secondary explicit cue or heavy center bare skin
             fGen >= 0.36f && (butt >= 0.38f || fBrst >= 0.40f || getSkinProfile().second >= 0.52f) ->
                 bestBoxPerClass[4]?.copy(isMultiCue = true)
 
-            // Cue B: Exposed Male Genitalia + female anatomical context (never triggers on shirtless men!)
             mGen >= 0.42f && (fBrst >= 0.40f || butt >= 0.36f || (belly >= 0.50f && faceF >= 0.45f && getSkinProfile().second >= 0.45f)) ->
                 bestBoxPerClass[14]?.copy(isMultiCue = true)
 
-            // Cue C: Exposed Female Breast (strictly beating covered-breast score -> excludes bikinis!) + explicit lower cue
             fBrst >= 0.52f && (fBrst > fBrstCov + 0.12f) && (
                     butt >= 0.28f ||
                             fGen >= 0.16f ||
@@ -640,7 +651,6 @@ class NsfwAiScanner(context: Context) {
                             (belly >= 0.55f && (fGen >= 0.14f || butt >= 0.14f || mGen >= 0.20f))
                     ) -> bestBoxPerClass[3]?.copy(isMultiCue = true)
 
-            // Cue D: Exposed Buttocks + explicit cue or dominant bare-skin center (excludes clothed jeans/gym shorts!)
             butt >= 0.58f && (fGen >= 0.18f || mGen >= 0.25f || fBrst >= 0.35f || getSkinProfile().second >= 0.72f) ->
                 bestBoxPerClass[2]?.copy(isMultiCue = true)
 
@@ -742,14 +752,14 @@ class NsfwAiScanner(context: Context) {
                     14 -> if (hasFemaleExplicitContext) score >= 0.55f else score >= 0.80f
                     6 -> score >= 0.54f
                     3 -> score >= 0.75f
-                    2 -> score >= 0.75f
+                    2 -> score >= 0.82f
                     else -> false
                 }
             }
             2 -> {
                 meetsLevelThreshold(classId, score, 1, hasFemaleExplicitContext) || when (classId) {
                     3 -> score >= 0.64f
-                    2 -> score >= 0.66f
+                    2 -> score >= 0.68f
                     0, 15, 17 -> score >= 0.64f
                     else -> false
                 }
@@ -800,7 +810,7 @@ class NsfwAiScanner(context: Context) {
         return if (count == 0) 0f else diffSum / count.toFloat()
     }
 
-    private fun computeInnerCoreSkinAndWhiteRatios(box: Box): Pair<Float, Float> {
+    private fun computeInnerCoreColorStats(box: Box): CoreColorStats {
         val bw = box.x2 - box.x1
         val bh = box.y2 - box.y1
         val insetX = bw * 0.15f
@@ -816,6 +826,7 @@ class NsfwAiScanner(context: Context) {
         var total = 0
         var skin = 0
         var whiteOrGrey = 0
+        var amberObj = 0
 
         var y = y1
         while (y < y2) {
@@ -833,16 +844,23 @@ class NsfwAiScanner(context: Context) {
 
                 if (yVal > 198f && abs(cb - 128f) < 12f && abs(cr - 128f) < 12f) {
                     whiteOrGrey++
-                } else if (yVal > 38f && cb in 75f..132f && cr in 131f..178f) {
-                    skin++
+                } else {
+                    if (yVal > 38f && cb in 75f..132f && cr in 131f..178f) {
+                        skin++
+                    }
+                    // High-amber orange/brown objects (brown eggs, peaches, oranges, golden bread rolls)
+                    if (r > 135 && (r - b) > 85 && cb < 101f && cr > 152f) {
+                        amberObj++
+                    }
                 }
                 total++
                 x += stepX
             }
             y += stepY
         }
-        if (total == 0) return 0f to 0f
-        return (skin.toFloat() / total.toFloat()) to (whiteOrGrey.toFloat() / total.toFloat())
+        if (total == 0) return CoreColorStats(0f, 0f, 0f)
+        val t = total.toFloat()
+        return CoreColorStats(skin / t, whiteOrGrey / t, amberObj / t)
     }
 
     private fun computeIoU(a: Box, b: Box): Float {

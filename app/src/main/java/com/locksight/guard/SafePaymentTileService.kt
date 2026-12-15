@@ -1,5 +1,6 @@
 package com.locksight.guard
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
@@ -15,6 +16,7 @@ class SafePaymentTileService : TileService() {
         refreshTileState()
     }
 
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     override fun onClick() {
         super.onClick()
         val prefs = PolicyController.prefs(this)
@@ -27,7 +29,6 @@ class SafePaymentTileService : TileService() {
         } else {
             val result = PolicyController.setSafePaymentMode(this, false)
             if (result == "NEEDS_ACCESSIBILITY") {
-                // Opens Accessibility Settings directly so the user just flips LockSight ON -> apps auto-restore!
                 val accIntent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
@@ -45,7 +46,7 @@ class SafePaymentTileService : TileService() {
                 }
                 Toast.makeText(
                     this,
-                    "Turn LockSight ON in Accessibility — all apps will restore automatically!",
+                    "Turn LockSight ON in Accessibility and all apps will restore automatically.",
                     Toast.LENGTH_LONG
                 ).show()
             } else {
