@@ -176,6 +176,12 @@ cp /sdcard/Download/setup-locksight-termux.sh ~ && sed -i 's/\r$//' ~/setup-lock
 ```
 5. **Important Security Step:** After signing back into your accounts and locking ADB inside LockSight, **uninstall Termux** so local wireless ADB cannot be used as a bypass later.
 
+> **What to Expect After Device Owner Setup (Normal Android Behavior):**
+> - **"Sign in with your work account" (First Google Login Only):** When adding your first Google account back after setup, Android shows a "Work email" screen because Enterprise Device Owner is active. Just type your normal personal `@gmail.com`. Your Gmail, Play Store, Photos, and YouTube work normally as personal accounts, and any 2nd or 3rd Google account uses the standard login screen. LockSight has no cloud servers and never sees your data.
+> - **Google Backup & Quick Share:** Android turns off Google Backup by default when Device Owner is activated. LockSight turns Google Backup (`setBackupServiceEnabled`) and Quick Share back on automatically on launch, and sets a clean "LockSight Personal Shield" label in your notification shade.
+> - **One-Time Home Screen Layout Reset (OnePlus / ColorOS):** On the first reboot after Device Owner activation, some OnePlus phones switch once to Drawer Mode. Switching back to Standard Mode restores your exact icon layout permanently.
+> - **Built-In App Cloner / Dual Apps / Secure Folder Limitation:** Because Android Enterprise Device Owner is active, OEMs (OnePlus/OPPO/Realme App Cloner, Xiaomi/POCO Dual Apps, Samsung Dual Messenger & Secure Folder, Vivo/iQOO App Clone) automatically disable their built-in `User 999` app cloning modules at the OS level. This is a strict Android limitation shared by every Device Owner app (like Andoff and Ice Box) and cannot be unlocked by app code. **OnePlus Private Safe** continues working normally. For second accounts, use official built-in switchers like WhatsApp's "Add account" option, WhatsApp Business, or Instagram's account switcher.
+
 ---
 
 ### Step 5: Seal DNS, Lock VPN & Lock ADB (Zero Loopholes)
