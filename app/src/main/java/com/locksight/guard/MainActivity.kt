@@ -252,6 +252,7 @@ class MainActivity : AppCompatActivity() {
             val p = PolicyController.prefs(this@MainActivity)
             val now = System.currentTimeMillis()
             val hasRunningCountdown = p.getLong("gplinks_bypass_until", 0L) > now ||
+                    p.getLong("remove_do_ready_at", 0L) > now ||
                     p.getLong("multi_user_ready_at", 0L) > now ||
                     p.getLong("multi_user_active_until", 0L) > now ||
                     p.getLong("ai_cooldown_ready_at", 0L) > now ||
@@ -1523,6 +1524,80 @@ class MainActivity : AppCompatActivity() {
                 renderScreen()
             })
         })
+
+        // --- CARD 8: REMOVE DEVICE OWNER & UNINSTALL (NO FACTORY RESET) ---
+        if (isOwner) {
+            rootLayout.addView(makeCard().apply {
+                val readyAt = prefs.getLong("remove_do_ready_at", 0L)
+                val adbWindowOpen = prefs.getLong("adb_active_until", 0L) > System.currentTimeMillis()
+                val now = System.currentTimeMillis()
+                val isDaylight = PolicyController.isDaylightWindow()
+                val removeRunning = readyAt > now
+                val removeHours = prefs.getInt("remove_do_countdown_hours", 6)
+                val isReady = readyAt in 1..now
+                val canRemoveNow = PolicyController.canRelinquishDeviceOwnerNow(this@MainActivity)
+
+                val subText = when {
+                    !isSealed -> "Setup not sealed yet • Ready to remove anytime"
+                    adbWindowOpen && isDaylight -> "Active Daytime ADB Window • Ready to remove now"
+                    removeRunning -> "Removal Countdown: ${(readyAt - now) / 3600000L}h ${((readyAt - now) % 3600000L) / 60000L}m left"
+                    isReady && isDaylight -> "Countdown Complete • Tap below to remove Device Owner"
+                    isReady -> "Countdown Done • Waiting for Daylight (7 AM - 6 PM)"
+                    else -> "Protected by 6h / 12h Daylight countdown (7 AM - 6 PM)"
+                }
+
+                addView(makeCardHeader("🔓", "#EF4444", "Remove Device Owner & Uninstall", subText))
+                addView(makeBody("Cleanly removes Enterprise Device Owner, resets Private DNS to automatic, clears Chrome/Edge/Brave policies, and unlocks normal uninstallation without a factory reset. Once NextDNS is sealed, requires a 6h or 12h countdown (or an active Daytime ADB window) between 7 AM and 6 PM."))
+
+                if (isSealed && !adbWindowOpen) {
+                    addView(makeButton(
+                        if (removeRunning && removeHours == 6) "Cancel 6-Hour Removal Countdown" else "Start 6-Hour Removal Countdown",
+                        if (removeRunning && removeHours == 6) "#EF4444" else "#334155",
+                        !removeRunning || removeHours == 6
+                    ) {
+                        if (removeRunning && removeHours == 6) {
+                            toast(PolicyController.cancelRemoveDeviceOwnerCountdown(this@MainActivity))
+                        } else {
+                            PolicyController.startRemoveDeviceOwnerCountdown(this@MainActivity, 6) { renderScreen() }
+                            toast("6-Hour Device Owner removal countdown started.")
+                        }
+                        renderScreen()
+                    })
+
+                    addView(makeButton(
+                        if (removeRunning && removeHours == 12) "Cancel 12-Hour Removal Countdown" else "Start 12-Hour Removal Countdown",
+                        if (removeRunning && removeHours == 12) "#EF4444" else "#1E293B",
+                        !removeRunning || removeHours == 12
+                    ) {
+                        if (removeRunning && removeHours == 12) {
+                            toast(PolicyController.cancelRemoveDeviceOwnerCountdown(this@MainActivity))
+                        } else {
+                            PolicyController.startRemoveDeviceOwnerCountdown(this@MainActivity, 12) { renderScreen() }
+                            toast("12-Hour Device Owner removal countdown started.")
+                        }
+                        renderScreen()
+                    })
+                }
+
+                addView(makeButton(
+                    if ((isReady || adbWindowOpen) && !isDaylight && isSealed) "Ready • Waiting for Daylight (7 AM - 6 PM)"
+                    else "Remove Device Owner & Clear All Locks",
+                    "#DC2626",
+                    canRemoveNow
+                ) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Remove Device Owner?")
+                        .setMessage("This will clear all LockSight restrictions, reset Private DNS to automatic, restore all apps, and remove Device Owner so you can uninstall LockSight normally without a factory reset.")
+                        .setPositiveButton("Yes, Remove Now") { _, _ ->
+                            val (_, msg) = PolicyController.relinquishDeviceOwnerCleanly(this@MainActivity)
+                            toast(msg)
+                            renderScreen()
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                })
+            })
+        }
     }
 
     // =========================================================================

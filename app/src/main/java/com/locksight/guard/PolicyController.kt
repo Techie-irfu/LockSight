@@ -43,6 +43,7 @@ object PolicyController {
     private var adbWindowRunnable: Runnable? = null
     private var multiUserCountdownRunnable: Runnable? = null
     private var multiUserWindowRunnable: Runnable? = null
+    private var removeDoCountdownRunnable: Runnable? = null
 
     @Volatile private var cachedBrowsers: Set<String>? = null
     @Volatile private var cachedEligibleGames: List<Pair<String, String>>? = null
@@ -1463,6 +1464,163 @@ object PolicyController {
         val activeUntil = prefs(ctx).getLong("multi_user_active_until", 0L)
         if (activeUntil > 0L && System.currentTimeMillis() >= activeUntil) {
             lockMultiUserAndClonerNow(ctx)
+        }
+    }
+
+    // --- 8C. IN-APP REMOVE DEVICE OWNER (6H / 12H DAYLIGHT COOLDOWN, ZERO FACTORY RESET) ---
+    fun startRemoveDeviceOwnerCountdown(ctx: Context, hours: Int, onUpdate: () -> Unit) {
+        val appCtx = ctx.applicationContext
+        val readyAt = System.currentTimeMillis() + (hours * 3600 * 1000L)
+        prefs(appCtx).edit()
+            .putLong("remove_do_ready_at", readyAt)
+            .putInt("remove_do_countdown_hours", hours)
+            .commit()
+
+        removeDoCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            val savedReady = prefs(appCtx).getLong("remove_do_ready_at", 0L)
+            if (savedReady == readyAt && System.currentTimeMillis() >= savedReady) {
+                sendTimerNotification(
+                    appCtx,
+                    "Device Owner Removal Ready",
+                    "Your $hours-hour countdown finished. Open LockSight between 7 AM and 6 PM to remove Device Owner.",
+                    1015
+                )
+                onUpdate()
+            }
+        }
+        removeDoCountdownRunnable = runnable
+        timerHandler.postDelayed(runnable, hours * 3600 * 1000L + 1000L)
+        onUpdate()
+    }
+
+    fun cancelRemoveDeviceOwnerCountdown(ctx: Context): String {
+        removeDoCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
+        removeDoCountdownRunnable = null
+        prefs(ctx).edit()
+            .putLong("remove_do_ready_at", 0L)
+            .putInt("remove_do_countdown_hours", 0)
+            .commit()
+        return "Device Owner removal countdown cancelled."
+    }
+
+    fun canRelinquishDeviceOwnerNow(ctx: Context): Boolean {
+        if (!isDeviceOwner(ctx)) return false
+        if (!isSystemSealed(ctx)) return true
+        val p = prefs(ctx)
+        val now = System.currentTimeMillis()
+        val removeReady = p.getLong("remove_do_ready_at", 0L) in 1..now
+        val adbWindowOpen = p.getLong("adb_active_until", 0L) > now
+        return isDaylightWindow() && (removeReady || adbWindowOpen)
+    }
+
+    @Suppress("DEPRECATION")
+    fun relinquishDeviceOwnerCleanly(ctx: Context): Pair<Boolean, String> {
+        val appCtx = ctx.applicationContext
+        if (!isDeviceOwner(appCtx)) return false to "LockSight is not currently Device Owner."
+        if (!canRelinquishDeviceOwnerNow(appCtx)) {
+            return false to "Locked: Complete the 6h/12h countdown and confirm during Daylight (7 AM - 6 PM)."
+        }
+
+        val dpm = dpm(appCtx)
+        val admin = admin(appCtx)
+        val p = prefs(appCtx)
+
+        // 1. Cancel all active timers, alarms & DPI VPN
+        cancelSafePayAlarms(appCtx)
+        listOf(
+            adBypassRunnable, aiCooldownRunnable, fullVpnCountdownRunnable, fullVpnWindowRunnable,
+            adbCountdownRunnable, adbWindowRunnable, multiUserCountdownRunnable,
+            multiUserWindowRunnable, removeDoCountdownRunnable
+        ).forEach { r -> r?.let { timerHandler.removeCallbacks(it) } }
+        setAlwaysOnDpiVpn(appCtx, false)
+        try { appCtx.startService(Intent(appCtx, LocalPacketVpnService::class.java).putExtra("mode", "STOP")) } catch (_: Exception) {}
+
+        // 2. Unsuspend every app ever paused by Safe Pay or Creative VPN
+        try {
+            val savedPay = p.getStringSet("suspended_safe_pay_pkgs", emptySet()) ?: emptySet()
+            val savedVpn = p.getStringSet("suspended_creative_vpn_pkgs", emptySet()) ?: emptySet()
+            val allToRestore = (
+                    savedPay + savedVpn +
+                            getAllRiskyAppsForPaymentSuspension(appCtx).toSet() +
+                            getAllRiskyAppsForVpnSuspension(appCtx).toSet()
+                    ).toTypedArray()
+            if (allToRestore.isNotEmpty()) {
+                dpm.setPackagesSuspended(admin, allToRestore, false)
+            }
+        } catch (_: Exception) {}
+
+        // 3. Clear managed browser URLBlocklist policies (Chrome, Edge, Brave, etc.)
+        val allBrowsers = (KNOWN_MANAGED_BROWSER_PKGS + getCachedBrowserPackages(appCtx)).toSet()
+        for (pkg in allBrowsers) {
+            try { dpm.setApplicationRestrictions(admin, pkg, Bundle()) } catch (_: Exception) {}
+        }
+
+        // 4. Clear LockTask, Force-Stop lock & Uninstall lock
+        try { dpm.setLockTaskPackages(admin, emptyArray()) } catch (_: Exception) {}
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try { dpm.setUserControlDisabledPackages(admin, emptyList()) } catch (_: Exception) {}
+        }
+        try { dpm.setUninstallBlocked(admin, appCtx.packageName, false) } catch (_: Exception) {}
+
+        // 5. Clear ALL OS user restrictions
+        val restrictionsToClear = listOf(
+            UserManager.DISALLOW_CONFIG_PRIVATE_DNS,
+            UserManager.DISALLOW_CONFIG_VPN,
+            UserManager.DISALLOW_DEBUGGING_FEATURES,
+            UserManager.DISALLOW_ADD_USER,
+            UserManager.DISALLOW_ADD_MANAGED_PROFILE,
+            UserManager.DISALLOW_INSTALL_APPS,
+            UserManager.DISALLOW_BLUETOOTH_SHARING
+        )
+        for (r in restrictionsToClear) {
+            try { dpm.clearUserRestriction(admin, r) } catch (_: Exception) {}
+        }
+        if (Build.VERSION.SDK_INT >= 34) {
+            try { dpm.clearUserRestriction(admin, "no_add_clone_profile") } catch (_: Exception) {}
+        }
+        if (Build.VERSION.SDK_INT >= 35) {
+            try { dpm.clearUserRestriction(admin, "no_add_private_profile") } catch (_: Exception) {}
+        }
+
+        // 6. Reset Private DNS to Automatic & restore consumer defaults
+        try {
+            dpm.setGlobalSetting(admin, "private_dns_mode", "opportunistic")
+            dpm.setGlobalSetting(admin, "private_dns_specifier", "")
+        } catch (_: Exception) {}
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try { dpm.setBackupServiceEnabled(admin, true) } catch (_: Exception) {}
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try { dpm.setOrganizationName(admin, null) } catch (_: Exception) {}
+        }
+
+        // 7. Reset saved seal/timer flags so Accessibility self-heal stays off
+        p.edit()
+            .putBoolean("system_sealed", false)
+            .putBoolean("acc2_sealed", false)
+            .putBoolean("safe_payment_mode_active", false)
+            .putBoolean("creative_vpn_active", false)
+            .putLong("gplinks_bypass_until", 0L)
+            .putLong("full_vpn_ready_at", 0L)
+            .putLong("full_vpn_active_until", 0L)
+            .putLong("adb_ready_at", 0L)
+            .putLong("adb_active_until", 0L)
+            .putLong("multi_user_ready_at", 0L)
+            .putLong("multi_user_active_until", 0L)
+            .putLong("remove_do_ready_at", 0L)
+            .putInt("remove_do_countdown_hours", 0)
+            .remove("suspended_safe_pay_pkgs")
+            .remove("suspended_creative_vpn_pkgs")
+            .commit()
+
+        // 8. Relinquish Device Owner cleanly (NEVER call removeActiveAdmin() on signed builds!)
+        return try {
+            dpm.clearDeviceOwnerApp(appCtx.packageName)
+            LockSightAccessibilityService.requestSelfDisableForPaymentMode()
+            true to "Device Owner removed and all system restrictions cleared! You can now uninstall LockSight normally."
+        } catch (e: Exception) {
+            false to "Could not remove Device Owner: ${e.message}"
         }
     }
 
