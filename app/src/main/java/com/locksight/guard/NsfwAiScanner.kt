@@ -45,10 +45,10 @@ class NsfwAiScanner(context: Context) {
             "ARMPITS_COVERED",          // 10 (Ignored)
             "ARMPITS_EXPOSED",          // 11 (Ignored)
             "FACE_MALE",                // 12 (Male Face Mask)
-            "BELLY_EXPOSED",            // 13 (Level 3 — Female Context Only)
-            "MALE_GENITALIA_EXPOSED",   // 14 (Level 1 — Contextual Co-Detection)
+            "BELLY_EXPOSED",            // 13 (Level 3 - Female Context Only)
+            "MALE_GENITALIA_EXPOSED",   // 14 (Level 1 - Contextual Co-Detection)
             "ANUS_COVERED",             // 15 (Level 2)
-            "FEMALE_BREAST_COVERED",    // 16 (Level 3 — Male-Chest Suppressed)
+            "FEMALE_BREAST_COVERED",    // 16 (Level 3 - Male-Chest Suppressed)
             "BUTTOCKS_COVERED"          // 17 (Level 2)
         )
 
@@ -85,7 +85,7 @@ class NsfwAiScanner(context: Context) {
             synchronized(diagLock) {
                 diagEntries.clear()
                 val started = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
-                diagEntries.addLast("=== LockSight v1.3.0 AI Spatial Diagnostic Trace (${seconds}s) ===")
+                diagEntries.addLast("=== LockSight v1.4.0 AI Spatial Diagnostic Trace (${seconds}s) ===")
                 diagEntries.addLast("Started: $started | Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
                 diagEntries.addLast("Format: CLASS=score%@(centerX%,centerY%,width%xheight%) | scrSkin=full-frame skin% | ctrSkin=center-zone skin%")
             }
@@ -189,7 +189,8 @@ class NsfwAiScanner(context: Context) {
         val hentaiScore: Float,
         val neutralScore: Float,
         val reason: String,
-        val needsFastRecheck: Boolean = false
+        val needsFastRecheck: Boolean = false,
+        val isLandscapeFrame: Boolean = false
     )
 
     init {
@@ -228,14 +229,15 @@ class NsfwAiScanner(context: Context) {
 
         val w = bitmap.width
         val h = bitmap.height
+        val isLandscape = w > h
         if (w <= 32 || h <= 32) {
-            return ScanResult(false, 0f, 0f, 0f, 1f, "Empty frame")
+            return ScanResult(false, 0f, 0f, 0f, 1f, "Empty frame", false, isLandscape)
         }
 
         val diagOn = isDiagnosticCaptureActive()
         val fingerprint = computeQuickFrameFingerprint(bitmap, aiLevel)
         if (!diagOn && consecutiveHits == 0 && fingerprint == lastFrameFingerprint) {
-            return lastFrameResult.copy(blocked = false, needsFastRecheck = false)
+            return lastFrameResult.copy(blocked = false, needsFastRecheck = false, isLandscapeFrame = isLandscape)
         }
 
         val cropRegions = mutableListOf<Rect>()
@@ -289,7 +291,7 @@ class NsfwAiScanner(context: Context) {
                 if (winningBox == null || candidate.score > winningBox.score) {
                     winningBox = candidate
                 }
-                if (!diagOn && !candidate.isMultiCue && isExp && candidate.classId != 14 && candidate.score >= 0.80f) break
+                if (!diagOn && !candidate.isMultiCue && isExp && candidate.classId != 14 && candidate.score >= 0.82f) break
             }
         }
 
@@ -304,10 +306,10 @@ class NsfwAiScanner(context: Context) {
             val className = LABELS[cls].replace("_", " ")
             val isExplicitHit = EXPOSED_LEVEL1_CLASSES.contains(cls) || winningBox.isMultiCue
 
-            // Multi-Cue hits NEVER instant-fire; BUTTOCKS_EXPOSED requires >= 0.92f for 1-frame instant
+            // Multi-Cue hits NEVER instant-fire (always 2-hit verified to keep normal reels false-positive free!)
             val isInstant = !winningBox.isMultiCue && when (cls) {
                 4, 6 -> score >= 0.74f
-                14 -> score >= 0.88f
+                14 -> score >= 0.86f
                 3 -> score >= 0.85f
                 2 -> score >= 0.92f
                 else -> false
@@ -349,7 +351,7 @@ class NsfwAiScanner(context: Context) {
 
         if (diagOn) {
             val appShort = currentPkg.substringAfterLast('.')
-            val orient = if (w > h) "LAND" else "PORT"
+            val orient = if (isLandscape) "LAND" else "PORT"
             val decision = when {
                 blocked -> "BLOCKED($triggerLabel)"
                 needsFastRecheck -> "VERIFYING($triggerLabel)"
@@ -366,7 +368,8 @@ class NsfwAiScanner(context: Context) {
             hentaiScore = 0f,
             neutralScore = (1f - max(bestExplicit, bestRevealing)).coerceIn(0f, 1f),
             reason = triggerLabel,
-            needsFastRecheck = needsFastRecheck
+            needsFastRecheck = needsFastRecheck,
+            isLandscapeFrame = isLandscape
         )
 
         lastFrameFingerprint = if (blocked || needsFastRecheck) 0L else fingerprint
@@ -390,6 +393,7 @@ class NsfwAiScanner(context: Context) {
         val scale = min(INPUT_SIZE / cropW, INPUT_SIZE / cropH)
         val activeW = cropW * scale
         val activeH = cropH * scale
+        val activeArea = (activeW * activeH).coerceAtLeast(1f)
 
         srcRect.set(region)
         dstRect.set(0f, 0f, activeW, activeH)
@@ -543,20 +547,33 @@ class NsfwAiScanner(context: Context) {
 
         val allFaceBoxes = femaleFaceBoxes + maleFaceBoxes
         val notes = if (collectDiag) mutableListOf<String>() else null
-        val hasSecondaryExplicitCue = maxClassScores[4] >= 0.18f || maxClassScores[14] >= 0.18f ||
-                maxClassScores[6] >= 0.18f || maxClassScores[3] >= 0.25f
+
+        fun hasOtherExplicitCue(excludeClass: Int): Boolean {
+            return (excludeClass != 4 && maxClassScores[4] >= 0.22f) ||
+                    (excludeClass != 14 && maxClassScores[14] >= 0.25f) ||
+                    (excludeClass != 6 && maxClassScores[6] >= 0.22f) ||
+                    (excludeClass != 3 && maxClassScores[3] >= 0.34f) ||
+                    (excludeClass != 2 && maxClassScores[2] >= 0.34f)
+        }
 
         fun verifyBoxSafety(box: Box): Boolean {
             val shortName = SHORT_LABELS[box.classId]
             val bw = (box.x2 - box.x1).toInt()
             val bh = (box.y2 - box.y1).toInt()
+            val boxAreaRatio = ((box.x2 - box.x1) * (box.y2 - box.y1)) / activeArea
+            val hasSecondaryCue = hasOtherExplicitCue(box.classId)
 
-            val overlapsFace = allFaceBoxes.any { face -> computeIoU(box, face) >= 0.16f || isCenterInside(box, face) }
-            if (overlapsFace) {
-                notes?.add("SKIP_FACE($shortName:${(box.score * 100).toInt()}%)")
-                return false
+            // 1. Face overlap rejection: exempt M_GEN_EXP >= 60% and F_GEN_EXP >= 60% so oral scenes are caught!
+            val allowFaceTouch = (box.classId == 14 && box.score >= 0.60f) || (box.classId == 4 && box.score >= 0.60f)
+            if (!allowFaceTouch) {
+                val overlapsFace = allFaceBoxes.any { face -> computeIoU(box, face) >= 0.16f || isCenterInside(box, face) }
+                if (overlapsFace) {
+                    notes?.add("SKIP_FACE($shortName:${(box.score * 100).toInt()}%)")
+                    return false
+                }
             }
 
+            // 2. Male-chest & male-face torso suppression (zero false positives on shirtless men)
             if (CHEST_OR_MIDRIFF_CLASSES.contains(box.classId)) {
                 val maxOverlapMb = maleBreastBoxes
                     .filter { mb -> computeIoU(box, mb) >= 0.12f || isCenterInside(box, mb) || isCenterInside(mb, box) }
@@ -570,34 +587,50 @@ class NsfwAiScanner(context: Context) {
                 }
             }
 
+            // 3. Calibrated blur rejection: only skips heavily pixelated/blurred mosaics (sh < 1.6),
+            //    NEVER kills real 78%-83% exposed breasts on smooth skin (sh 2.0-5.5)!
             val innerSharp = computeInnerCoreSharpness(box)
             if (aiLevel == 1 && EXPOSED_LEVEL1_CLASSES.contains(box.classId)) {
-                val isBlurredCensor = when (box.classId) {
-                    4 -> box.score < 0.74f && innerSharp < 7.2f
-                    3 -> box.score < 0.84f && innerSharp < 7.2f
-                    2, 6 -> box.score < 0.78f && innerSharp < 6.8f
-                    else -> false
-                }
-                if (isBlurredCensor) {
+                val isHeavilyBlurredMosaic = box.score < 0.76f && innerSharp < 1.6f
+                if (isHeavilyBlurredMosaic) {
                     notes?.add("SKIP_BLUR($shortName:${(box.score * 100).toInt()}%,sh=${"%.1f".format(innerSharp)})")
                     return false
                 }
             }
 
             val stats = computeInnerCoreColorStats(box)
+
+            // 4. Reject glossy white/grey non-skin objects (squishy toys, white shirts, paper)
             if ((box.classId == 3 || box.classId == 2 || box.classId == 16) &&
                 stats.whiteOrGreyRatio >= 0.34f && box.score < 0.91f
             ) {
-                notes?.add("SKIP_WHITE_OBJ($shortName:${(box.score * 100).toInt()}%,wht=${(stats.whiteOrGreyRatio * 100).toInt()}%,skin=${(stats.skinRatio * 100).toInt()}%)")
+                notes?.add("SKIP_WHITE_OBJ($shortName:${(box.score * 100).toInt()}%,wht=${(stats.whiteOrGreyRatio * 100).toInt()}%)")
                 return false
             }
 
-            // Reject brown eggs / peaches / oranges / bread rolls triggering standalone BUTTOCKS_EXPOSED
-            if (box.classId == 2 && !hasSecondaryExplicitCue && box.score < 0.92f && stats.amberObjectRatio >= 0.38f) {
-                notes?.add("SKIP_AMBER_OBJ($shortName:${(box.score * 100).toInt()}%,amb=${(stats.amberObjectRatio * 100).toInt()}%,skin=${(stats.skinRatio * 100).toInt()}%)")
+            // 5. Reject amber/orange food/organ/egg blobs (fixes Brown Eggs AND Fatty Liver short!)
+            if ((box.classId == 2 || box.classId == 4) &&
+                !hasSecondaryCue &&
+                box.score < 0.92f &&
+                stats.amberObjectRatio >= 0.38f
+            ) {
+                notes?.add("SKIP_AMBER_OBJ($shortName:${(box.score * 100).toInt()}%,amb=${(stats.amberObjectRatio * 100).toInt()}%)")
                 return false
             }
 
+            // 6. Reject oversized low-confidence solo F_GEN_EXP blobs (like liver/medical animations covering >38% of frame)
+            if (box.classId == 4 && !hasSecondaryCue && box.score < 0.65f && boxAreaRatio > 0.38f) {
+                notes?.add("SKIP_GIANT_BLOB($shortName:${(box.score * 100).toInt()}%,area=${(boxAreaRatio * 100).toInt()}%)")
+                return false
+            }
+
+            // 7. Reject macro close-ups with heavy amber food tones
+            if (box.classId == 14 && box.isMultiCue && stats.amberObjectRatio >= 0.35f) {
+                notes?.add("SKIP_AMBER_MGEN($shortName:${(box.score * 100).toInt()}%,amb=${(stats.amberObjectRatio * 100).toInt()}%)")
+                return false
+            }
+
+            // 8. Inner-core skin verification
             if (EXPOSED_LEVEL1_CLASSES.contains(box.classId) || box.classId == 13) {
                 val minSkin = when {
                     box.classId == 14 && !hasFemaleExplicitContext -> 0.34f
@@ -605,7 +638,7 @@ class NsfwAiScanner(context: Context) {
                     else -> 0.24f
                 }
                 if (stats.skinRatio < minSkin) {
-                    notes?.add("SKIP_SKIN($shortName:${(box.score * 100).toInt()}%,skin=${(stats.skinRatio * 100).toInt()}%,wht=${(stats.whiteOrGreyRatio * 100).toInt()}%)")
+                    notes?.add("SKIP_SKIN($shortName:${(box.score * 100).toInt()}%,skin=${(stats.skinRatio * 100).toInt()}%)")
                     return false
                 }
             }
@@ -628,9 +661,10 @@ class NsfwAiScanner(context: Context) {
             }
         }
 
-        // 2. Precision Multi-Cue Scene Fusion (Catches side-angle & obscured explicit videos; always requires 2-hit verification!)
+        // 2. Precision Multi-Cue Scene Fusion (Always requires 2-hit verification to prevent single-frame false positives!)
         val fGen = maxClassScores[4]
         val mGen = maxClassScores[14]
+        val anus = maxClassScores[6]
         val fBrst = maxClassScores[3]
         val fBrstCov = maxClassScores[16]
         val butt = maxClassScores[2]
@@ -638,21 +672,35 @@ class NsfwAiScanner(context: Context) {
         val faceF = maxClassScores[1]
 
         val fusionCandidate: Box? = when {
-            fGen >= 0.36f && (butt >= 0.38f || fBrst >= 0.40f || getSkinProfile().second >= 0.52f) ->
+            // Cue A: Exposed Female Genitalia + REAL second explicit cue (never solo ctrSkin -> fixes Bird & Liver false positives!)
+            fGen >= 0.36f && (butt >= 0.32f || fBrst >= 0.36f || mGen >= 0.25f || anus >= 0.25f) ->
                 bestBoxPerClass[4]?.copy(isMultiCue = true)
 
-            mGen >= 0.42f && (fBrst >= 0.40f || butt >= 0.36f || (belly >= 0.50f && faceF >= 0.45f && getSkinProfile().second >= 0.45f)) ->
+            // Cue B: Exposed Male Genitalia + female anatomical context
+            mGen >= 0.42f && (fBrst >= 0.38f || butt >= 0.34f || (belly >= 0.50f && faceF >= 0.45f && getSkinProfile().second >= 0.45f)) ->
                 bestBoxPerClass[14]?.copy(isMultiCue = true)
 
+            // Cue C: Exposed Female Breast (strictly beating covered-breast score -> excludes bikinis!)
             fBrst >= 0.52f && (fBrst > fBrstCov + 0.12f) && (
                     butt >= 0.28f ||
                             fGen >= 0.16f ||
                             mGen >= 0.25f ||
-                            (belly >= 0.55f && (fGen >= 0.14f || butt >= 0.14f || mGen >= 0.20f))
+                            (belly >= 0.55f && (fGen >= 0.14f || butt >= 0.14f || mGen >= 0.20f)) ||
+                            // Close-up exposed breast with female face & dominant bare skin (catches vertical boob-grab reels!)
+                            (fBrst >= 0.66f && (fBrst > fBrstCov + 0.20f) && faceF >= 0.55f && getSkinProfile().second >= 0.80f)
                     ) -> bestBoxPerClass[3]?.copy(isMultiCue = true)
 
-            butt >= 0.58f && (fGen >= 0.18f || mGen >= 0.25f || fBrst >= 0.35f || getSkinProfile().second >= 0.72f) ->
+            // Cue D: Exposed Buttocks + secondary explicit cue or extreme bare center skin
+            butt >= 0.58f && (fGen >= 0.18f || mGen >= 0.25f || fBrst >= 0.35f || getSkinProfile().second >= 0.78f) ->
                 bestBoxPerClass[2]?.copy(isMultiCue = true)
+
+            // Cue E: Oral / Close-Up Male Genitalia + Female Face + High Bare Center Skin (catches vertical oral reels!)
+            mGen >= 0.60f && faceF >= 0.45f && getSkinProfile().second >= 0.65f ->
+                bestBoxPerClass[14]?.copy(isMultiCue = true)
+
+            // Cue F: Full Macro Explicit Close-Up (catches full-screen genital closeups where face/chest are off-screen!)
+            mGen >= 0.55f && getSkinProfile().first >= 0.74f && getSkinProfile().second >= 0.85f ->
+                bestBoxPerClass[14]?.copy(isMultiCue = true)
 
             else -> null
         }
@@ -749,7 +797,7 @@ class NsfwAiScanner(context: Context) {
             1 -> {
                 when (classId) {
                     4 -> score >= 0.52f
-                    14 -> if (hasFemaleExplicitContext) score >= 0.55f else score >= 0.80f
+                    14 -> if (hasFemaleExplicitContext) score >= 0.55f else score >= 0.78f
                     6 -> score >= 0.54f
                     3 -> score >= 0.75f
                     2 -> score >= 0.82f
@@ -848,7 +896,6 @@ class NsfwAiScanner(context: Context) {
                     if (yVal > 38f && cb in 75f..132f && cr in 131f..178f) {
                         skin++
                     }
-                    // High-amber orange/brown objects (brown eggs, peaches, oranges, golden bread rolls)
                     if (r > 135 && (r - b) > 85 && cb < 101f && cr > 152f) {
                         amberObj++
                     }

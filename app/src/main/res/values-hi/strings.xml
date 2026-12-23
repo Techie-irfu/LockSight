@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LockSight</string>
+    <string name="app_tagline">स्वायत सिस्टम और विज़न गार्ड</string>
+    <string name="tab_home">होम</string>
+    <string name="tab_shield">शील्ड</string>
+    <string name="tab_vaults">वॉल्ट्स</string>
+    <string name="tab_zen">ज़ेन</string>
+    <string name="screen_checklist">सेटअप चेकलिस्ट</string>
+    <string name="screen_features">फीचर्स और गाइड</string>
+    <string name="screen_about">लॉकसाइट के बारे में</string>
+    <string name="screen_arcade">ज़ेन फोकस आर्केड</string>
+    <string name="menu_title">लॉकसाइट मेनू</string>
+</resources>

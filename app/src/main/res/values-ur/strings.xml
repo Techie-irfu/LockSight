@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LockSight</string>
+    <string name="app_tagline">خودکار سسٹم اور وژن گارڈ</string>
+    <string name="tab_home">ہوم</string>
+    <string name="tab_shield">شیلڈ</string>
+    <string name="tab_vaults">والٹس</string>
+    <string name="tab_zen">زین</string>
+    <string name="screen_checklist">سیٹ اپ چیک لسٹ</string>
+    <string name="screen_features">فیچرز</string>
+    <string name="screen_about">LockSight کے بارے میں</string>
+    <string name="screen_arcade">زین فوکس آرکیڈ</string>
+    <string name="menu_title">LockSight مینو</string>
+</resources>

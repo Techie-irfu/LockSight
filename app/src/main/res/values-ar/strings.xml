@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LockSight</string>
+    <string name="app_tagline">حارس النظام والرؤية الذاتي</string>
+    <string name="tab_home">الرئيسية</string>
+    <string name="tab_shield">الحماية</string>
+    <string name="tab_vaults">الأقفال</string>
+    <string name="tab_zen">الصفاء</string>
+    <string name="screen_checklist">قائمة الإعداد</string>
+    <string name="screen_features">الميزات والدليل</string>
+    <string name="screen_about">حول LockSight</string>
+    <string name="screen_arcade">ألعاب التركيز</string>
+    <string name="menu_title">قائمة LockSight</string>
+</resources>

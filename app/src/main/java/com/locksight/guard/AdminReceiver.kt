@@ -23,9 +23,14 @@ class AdminReceiver : DeviceAdminReceiver() {
                 PolicyController.checkAndRestoreSafePayIfExpired(context)
                 Thread { PolicyController.applyManagedBrowserBlocklist(context.applicationContext) }.start()
                 PolicyController.enforceAccessibilityService(context)
+                PolicyController.checkAndUnsuspendExpiredStrikeApps(context)
+                PolicyController.checkAndEndIroncladLockdown(context)
             }
             PolicyController.ACTION_SAFE_PAY_EXPIRED -> {
                 PolicyController.handleSafePayTimerExpired(context)
+            }
+            PolicyController.ACTION_UNSUSPEND_STRIKE_APP -> {
+                PolicyController.checkAndUnsuspendExpiredStrikeApps(context)
             }
             PolicyController.ACTION_SELF_HEAL_ACCESSIBILITY -> {
                 PolicyController.handleSelfHealAccessibility(context)

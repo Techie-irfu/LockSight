@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LockSight</string>
+    <string name="app_tagline">Bouclier Autonome Système &amp; Vision</string>
+    <string name="tab_home">Accueil</string>
+    <string name="tab_shield">Bouclier</string>
+    <string name="tab_vaults">Coffres</string>
+    <string name="tab_zen">Zen</string>
+    <string name="screen_checklist">Liste de Configuration</string>
+    <string name="screen_features">Fonctionnalités</string>
+    <string name="screen_about">À propos de LockSight</string>
+    <string name="screen_arcade">Arcade Zen</string>
+    <string name="menu_title">Menu LockSight</string>
+</resources>

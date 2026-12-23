@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LockSight</string>
+    <string name="app_tagline">தன்னியக்க சிஸ்டம் &amp; விஷன் கார்டு</string>
+    <string name="tab_home">முகப்பு</string>
+    <string name="tab_shield">ஷீல்டு</string>
+    <string name="tab_vaults">வால்ட்ஸ்</string>
+    <string name="tab_zen">ஜென்</string>
+    <string name="screen_checklist">அமைப்பு பட்டியல்</string>
+    <string name="screen_features">அம்சங்கள்</string>
+    <string name="screen_about">LockSight பற்றி</string>
+    <string name="screen_arcade">ஜென் ஃபோகஸ் ஆர்கேட்</string>
+    <string name="menu_title">LockSight மெனு</string>
+</resources>

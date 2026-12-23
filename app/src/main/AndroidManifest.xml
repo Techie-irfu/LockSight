@@ -5,13 +5,18 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission
         android:name="android.permission.WRITE_SECURE_SETTINGS"
         tools:ignore="ProtectedPermissions" />
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
 
     <queries>
+        <package android:name="moe.shizuku.privileged.api" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
@@ -60,12 +65,13 @@
         android:allowBackup="false"
         android:icon="@drawable/ic_locksight_logo"
         android:roundIcon="@drawable/ic_locksight_logo"
-        android:label="LockSight"
+        android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+        android:theme="@style/Theme.LockSight">
 
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -85,6 +91,7 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="com.locksight.guard.ACTION_SAFE_PAY_EXPIRED" />
                 <action android:name="com.locksight.guard.ACTION_SELF_HEAL_ACCESSIBILITY" />
+                <action android:name="com.locksight.guard.ACTION_UNSUSPEND_STRIKE_APP" />
             </intent-filter>
         </receiver>
 
@@ -101,6 +108,15 @@
         </service>
 
         <service
+            android:name=".SafePayWatcherService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Monitors the active banking app during temporary Auto Safe Pay sessions so protection restores immediately when the user exits." />
+        </service>
+
+        <service
             android:name=".LocalPacketVpnService"
             android:exported="false"
             android:permission="android.permission.BIND_VPN_SERVICE">
@@ -108,6 +124,15 @@
                 <action android:name="android.net.VpnService" />
             </intent-filter>
         </service>
+
+        <!-- Shizuku Binder Provider for No-PC On-Device Activation -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <!-- Quick Settings Tile 1: 15-Min Ad-Gated Link Bypass -->
         <service
@@ -133,7 +158,7 @@
             </intent-filter>
         </service>
 
-        <!-- Quick Settings Tile 3: Safe Payment Mode (Paytm / Banking) -->
+        <!-- Quick Settings Tile 3: Safe Payment Mode -->
         <service
             android:name=".SafePaymentTileService"
             android:exported="true"

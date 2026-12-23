@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LockSight</string>
+    <string name="app_tagline">Pelindung Sistem &amp; Visi Otonom</string>
+    <string name="tab_home">Beranda</string>
+    <string name="tab_shield">Perisai</string>
+    <string name="tab_vaults">Brankas</string>
+    <string name="tab_zen">Zen</string>
+    <string name="screen_checklist">Daftar Pengaturan</string>
+    <string name="screen_features">Fitur</string>
+    <string name="screen_about">Tentang LockSight</string>
+    <string name="screen_arcade">Arkade Zen</string>
+    <string name="menu_title">Menu LockSight</string>
+</resources>

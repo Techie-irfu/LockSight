@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LockSight</string>
+    <string name="app_tagline">Autonomer System- &amp; Sichtschutz</string>
+    <string name="tab_home">Start</string>
+    <string name="tab_shield">Schutz</string>
+    <string name="tab_vaults">Tresore</string>
+    <string name="tab_zen">Zen</string>
+    <string name="screen_checklist">Setup-Checkliste</string>
+    <string name="screen_features">Funktionen</string>
+    <string name="screen_about">Über LockSight</string>
+    <string name="screen_arcade">Zen-Arkade</string>
+    <string name="menu_title">LockSight-Menü</string>
+</resources>

@@ -3,276 +3,354 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LockSight — Bypass-Proof Android Content Blocker &amp; Vision Guard</title>
-  <meta name="description" content="LockSight is a free, open-source Android porn blocker and digital wellbeing shield using Enterprise Device Owner, zero-ping NextDNS, and offline Aegis Vision Guard." />
-  <meta name="keywords" content="LockSight, Android porn blocker, bypass proof blocker Android, Device Owner blocker, NextDNS Android, Aegis Vision Guard, NudeNet Android, open source content blocker" />
-  <meta name="author" content="Mohammed Irfan (@Techie-irfu)" />
-  <link rel="canonical" href="https://techie-irfu.github.io/LockSight/" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0f19'/%3E%3Cpath d='M32 10L14 18v14c0 11.5 7.7 22.2 18 26 10.3-3.8 18-14.5 18-26V18L32 10z' fill='%2338bdf8'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%230b0f19'/%3E%3C/svg%3E" />
-
-  <!-- Open Graph & Social Card Previews (Reddit, WhatsApp, Telegram, X) -->
-  <meta property="og:title" content="LockSight — Bypass-Proof Android Content Blocker" />
-  <meta property="og:description" content="Free, open-source Android 11+ shield using Enterprise Device Owner, zero-ping NextDNS, and offline ONNX AI—without breaking gaming, banking, or UPI." />
-  <meta property="og:type" content="website" />
-  <meta property="og:url" content="https://techie-irfu.github.io/LockSight/" />
-  <meta property="og:image" content="https://raw.githubusercontent.com/Techie-irfu/LockSight/main/screenshots/shield.jpg" />
-  <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="LockSight — Bypass-Proof Android Content Blocker" />
-  <meta name="twitter:description" content="Enterprise Device Owner + Zero-Ping NextDNS + Offline ONNX AI for Android 11+." />
-  <meta name="twitter:image" content="https://raw.githubusercontent.com/Techie-irfu/LockSight/main/screenshots/shield.jpg" />
-
-  <!-- Google Search Console Verification -->
-  <meta name="google-site-verification" content="t-b_B7H5o4Y9dkDNGtkJzPG1LZNsxMFuP9ySL6xNENg" />
-
-  <!-- Structured Data for Google Search (SoftwareApplication) -->
-  <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@type": "SoftwareApplication",
-    "name": "LockSight",
-    "operatingSystem": "Android 11+",
-    "applicationCategory": "UtilitiesApplication",
-    "license": "https://www.gnu.org/licenses/agpl-3.0.en.html",
-    "url": "https://techie-irfu.github.io/LockSight/",
-    "downloadUrl": "https://github.com/Techie-irfu/LockSight/releases/latest",
-    "author": {
-      "@type": "Person",
-      "name": "Mohammed Irfan",
-      "url": "https://github.com/Techie-irfu"
-    },
-    "offers": {
-      "@type": "Offer",
-      "price": "0",
-      "priceCurrency": "USD"
-    },
-    "description": "Free, open-source Android content blocker using Enterprise Device Owner, zero-ping NextDNS rotation, and offline ONNX anatomical vision detection."
-  }
-  </script>
-
+  <title>LockSight - Unbreakable Open-Source Android Content Shield</title>
+  <meta name="description" content="LockSight is a free, open-source Android 11+ content shield using Enterprise Device Owner, locked NextDNS, offline NudeNet v3 AI, Auto Safe Pay, and Focus Mode." />
   <style>
     :root {
-      --bg: #0b0f19;
-      --card: #131a2a;
-      --border: #1e293b;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --accent-hover: #0284c7;
-      --green: #10b981;
+      --bg: #070B14;
+      --surface: #111827;
+      --surface-elev: #172136;
+      --border: #1F2D46;
+      --cyan: #38BDF8;
+      --blue: #2563EB;
+      --emerald: #10B981;
+      --violet: #8B5CF6;
+      --amber: #F59E0B;
+      --text: #F8FAFC;
+      --muted: #94A3B8;
+      --dim: #64748B;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at top center, #0F1D36 0%, var(--bg) 52%);
       color: var(--text);
-      line-height: 1.6;
-      padding: 20px;
+      line-height: 1.65;
     }
-    .container { max-width: 960px; margin: 0 auto; }
-    header {
-      text-align: center;
-      padding: 56px 16px 40px;
+    a { color: var(--cyan); text-decoration: none; }
+    .container { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+
+    /* Nav */
+    nav {
+      position: sticky; top: 0; z-index: 20;
+      background: rgba(7, 11, 20, 0.86);
+      backdrop-filter: blur(12px);
       border-bottom: 1px solid var(--border);
     }
-    .badge {
-      display: inline-block;
-      background: rgba(56, 189, 248, 0.12);
-      color: var(--accent);
-      border: 1px solid rgba(56, 189, 248, 0.3);
-      padding: 6px 14px;
-      border-radius: 999px;
-      font-size: 0.85rem;
-      font-weight: 600;
-      margin-bottom: 16px;
+    .nav-inner {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 14px 0; gap: 16px;
     }
-    h1 { font-size: clamp(2.1rem, 5vw, 2.9rem); letter-spacing: -0.02em; margin-bottom: 16px; }
-    .subtitle {
-      max-width: 680px;
-      margin: 0 auto 30px;
-      color: var(--muted);
-      font-size: 1.1rem;
-    }
-    .cta-group { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 800; font-size: 1.2rem; color: var(--text); }
+    .nav-links { display: flex; gap: 22px; align-items: center; font-size: 0.92rem; }
+    .nav-links a { color: var(--muted); font-weight: 600; }
+    .nav-links a:hover { color: var(--cyan); }
     .btn {
-      display: inline-block;
-      padding: 14px 26px;
-      border-radius: 10px;
-      font-weight: 600;
-      text-decoration: none;
-      transition: 0.2s;
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 12px 22px; border-radius: 12px; font-weight: 700; font-size: 0.95rem;
+      border: 1px solid transparent; transition: transform 0.15s ease, opacity 0.15s ease;
     }
-    .btn-primary { background: var(--accent); color: #0b0f19; }
-    .btn-primary:hover { background: var(--accent-hover); color: #fff; }
-    .btn-secondary { background: var(--card); color: var(--text); border: 1px solid var(--border); }
-    .btn-secondary:hover { border-color: var(--accent); }
-    section { padding: 48px 0; border-bottom: 1px solid var(--border); }
-    h2 { font-size: clamp(1.45rem, 3.5vw, 1.8rem); margin-bottom: 24px; text-align: center; }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-      gap: 20px;
+    .btn:hover { transform: translateY(-1px); opacity: 0.95; }
+    .btn-primary { background: var(--blue); color: #fff; }
+    .btn-emerald { background: var(--emerald); color: #041710; }
+    .btn-outline { background: var(--surface); color: var(--text); border-color: var(--border); }
+
+    /* Hero */
+    .hero { text-align: center; padding: 72px 0 48px; }
+    .pill {
+      display: inline-block; padding: 6px 14px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.35);
+      color: var(--cyan); font-size: 0.82rem; font-weight: 700; margin-bottom: 18px;
     }
+    .hero h1 {
+      font-size: clamp(2.1rem, 5vw, 3.4rem); font-weight: 900; line-height: 1.15;
+      letter-spacing: -0.02em; max-width: 820px; margin: 0 auto 18px;
+    }
+    .hero h1 span { color: var(--cyan); }
+    .hero p {
+      color: var(--muted); font-size: 1.08rem; max-width: 680px; margin: 0 auto 28px;
+    }
+    .hero-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-bottom: 24px; }
+    .trust-strip {
+      display: flex; flex-wrap: wrap; justify-content: center; gap: 18px;
+      color: var(--dim); font-size: 0.86rem; font-weight: 600;
+    }
+
+    /* Sections */
+    section { padding: 56px 0; }
+    .section-kicker {
+      color: var(--cyan); font-size: 0.78rem; font-weight: 800;
+      letter-spacing: 0.12em; text-transform: uppercase; margin-bottom: 8px; text-align: center;
+    }
+    .section-title {
+      font-size: clamp(1.6rem, 3.2vw, 2.2rem); font-weight: 800;
+      text-align: center; margin-bottom: 12px;
+    }
+    .section-sub {
+      color: var(--muted); text-align: center; max-width: 650px;
+      margin: 0 auto 36px; font-size: 0.98rem;
+    }
+
+    /* Screenshot strip */
+    .shots {
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px;
+      align-items: start;
+    }
+    .shot-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 18px; padding: 8px; text-align: center;
+    }
+    .shot-card img {
+      width: 100%; border-radius: 12px; display: block;
+    }
+    .shot-card span {
+      display: block; margin-top: 8px; font-size: 0.8rem; color: var(--muted); font-weight: 600;
+    }
+
+    /* Feature Grid */
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
     .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 24px;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 20px; padding: 22px;
     }
-    .card h3 { color: var(--accent); margin-bottom: 10px; font-size: 1.15rem; }
-    .card p { color: var(--muted); font-size: 0.95rem; }
+    .badge {
+      display: inline-block; padding: 4px 10px; border-radius: 8px;
+      font-size: 0.74rem; font-weight: 800; letter-spacing: 0.04em; margin-bottom: 12px;
+    }
+    .b-cyan { background: rgba(56, 189, 248, 0.14); color: var(--cyan); }
+    .b-emerald { background: rgba(16, 185, 129, 0.14); color: var(--emerald); }
+    .b-violet { background: rgba(139, 92, 246, 0.16); color: var(--violet); }
+    .b-amber { background: rgba(245, 158, 11, 0.15); color: var(--amber); }
+    .card h3 { font-size: 1.08rem; margin-bottom: 8px; }
+    .card p { color: var(--muted); font-size: 0.92rem; }
+
+    /* Table */
     .table-wrap {
-      width: 100%;
-      overflow-x: auto;
-      -webkit-overflow-scrolling: touch;
-      border-radius: 12px;
-      border: 1px solid var(--border);
+      overflow-x: auto; background: var(--surface);
+      border: 1px solid var(--border); border-radius: 20px;
     }
-    table {
-      width: 100%;
-      min-width: 560px;
-      border-collapse: collapse;
-      background: var(--card);
-      font-size: 0.95rem;
-    }
-    th, td { padding: 14px 16px; text-align: left; border-bottom: 1px solid var(--border); }
+    table { width: 100%; border-collapse: collapse; min-width: 640px; }
+    th, td { padding: 14px 18px; text-align: left; border-bottom: 1px solid var(--border); font-size: 0.92rem; }
+    th { background: var(--surface-elev); color: var(--cyan); font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.06em; }
     tr:last-child td { border-bottom: none; }
-    th { background: #182236; color: var(--accent); }
-    td.good { color: var(--green); font-weight: 600; }
-    .steps {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 28px;
-      max-width: 720px;
-      margin: 0 auto;
+    td:nth-child(2) { color: var(--muted); }
+    td:nth-child(3) { color: var(--text); font-weight: 600; }
+
+    /* Setup steps */
+    .step-num {
+      display: inline-flex; width: 30px; height: 30px; border-radius: 10px;
+      background: rgba(56, 189, 248, 0.16); color: var(--cyan);
+      align-items: center; justify-content: center; font-weight: 800; margin-bottom: 10px;
     }
-    .steps ol { padding-left: 20px; }
-    .steps li { margin-bottom: 14px; color: var(--muted); }
-    .steps li:last-child { margin-bottom: 0; }
-    .steps strong { color: var(--text); }
-    code {
-      background: #0b0f19;
-      color: var(--accent);
-      border: 1px solid var(--border);
-      padding: 2px 7px;
-      border-radius: 6px;
-      font-size: 0.9em;
+    .callout {
+      margin-top: 20px; padding: 16px 20px; border-radius: 16px;
+      background: rgba(16, 185, 129, 0.09); border: 1px solid rgba(16, 185, 129, 0.32);
+      color: var(--muted); font-size: 0.92rem;
     }
+    .callout strong { color: var(--emerald); }
+
+    /* Footer */
     footer {
-      text-align: center;
-      padding: 40px 20px;
-      color: var(--muted);
-      font-size: 0.9rem;
+      border-top: 1px solid var(--border); padding: 36px 0 48px;
+      text-align: center; color: var(--dim); font-size: 0.88rem;
     }
-    footer a { color: var(--accent); text-decoration: none; }
-    footer a:hover { text-decoration: underline; }
+    .footer-links { display: flex; flex-wrap: wrap; justify-content: center; gap: 20px; margin-bottom: 14px; }
+
+    @media (max-width: 900px) {
+      .grid-3 { grid-template-columns: 1fr; }
+      .grid-2 { grid-template-columns: 1fr; }
+      .shots { grid-template-columns: repeat(2, 1fr); }
+      .nav-links { display: none; }
+    }
   </style>
 </head>
 <body>
-  <div class="container">
-    <header>
-      <div class="badge">Free &amp; Open-Source • Android 11+ • AGPL-3.0</div>
-      <h1>LockSight</h1>
-      <p class="subtitle">
-        Enterprise Device Owner + Zero-Ping NextDNS + On-Device Aegis Vision Guard. Built for people tired of bypassing their own blockers at 2 AM—without breaking banking, UPI, or gaming.
-      </p>
-      <div class="cta-group">
-        <a href="https://github.com/Techie-irfu/LockSight/releases/latest" class="btn btn-primary">Download Latest Release</a>
-        <a href="https://github.com/Techie-irfu/LockSight" class="btn btn-secondary">View Source on GitHub</a>
-      </div>
-    </header>
-
-    <section>
-      <h2>Why LockSight Cannot Be Bypassed</h2>
-      <div class="grid">
-        <div class="card">
-          <h3>Enterprise Device Owner</h3>
-          <p>Grays out Private DNS, Uninstall, Force Stop, and third-party VPNs at the Android OS level—no weak Device Admin captchas.</p>
-        </div>
-        <div class="card">
-          <h3>Zero-Ping NextDNS Engine</h3>
-          <p>Uses native Android Private DNS with 0ms gaming ping impact, 0% idle battery drain, and 15-day dual-account auto-rotation (600k free queries/month).</p>
-        </div>
-        <div class="card">
-          <h3>Aegis Neural Vision Guard</h3>
-          <p>100% offline anatomical vision detection powered by NudeNet v3 &amp; ONNX Runtime to catch explicit visuals in offline videos, Telegram, and browsers.</p>
-        </div>
-        <div class="card">
-          <h3>Safe Payment Mode (UPI Ready)</h3>
-          <p>One-tap Quick Settings tile pauses Accessibility for 3 minutes so strict banking and UPI apps (GPay, Paytm) work smoothly with auto-restore.</p>
-        </div>
-        <div class="card">
-          <h3>Independent Anti-Soft-Lock Vaults</h3>
-          <p>Private DNS, VPN Lock, Multi-User/System Cloner Lock, and Daylight-Only ADB Lock (12h/24h, 7 AM – 6 PM) are all separate controls so you never lock yourself out.</p>
-        </div>
-        <div class="card">
-          <h3>Zen Sanctuary &amp; Multi-Faith</h3>
-          <p>Full-screen urge lockout with box breathing, built-in offline nature audio, focus games, and daily reflections in Islamic, Hindu, Christian, Universal, or Minimal modes.</p>
-        </div>
-      </div>
-    </section>
-
-    <section>
-      <h2>How LockSight Compares</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Bypass / Pain Point</th>
-              <th>Typical Play Store Blockers</th>
-              <th>LockSight</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><strong>Turning off Private DNS</strong></td>
-              <td>Cannot lock Android DNS menu</td>
-              <td class="good">Permanently grayed out via Device Owner</td>
-            </tr>
-            <tr>
-              <td><strong>Uninstalling / Force Stopping</strong></td>
-              <td>Bypassed via Device Admin captcha</td>
-              <td class="good">Uninstall &amp; Force Stop disabled by OS</td>
-            </tr>
-            <tr>
-              <td><strong>Gaming Ping &amp; Battery</strong></td>
-              <td>24/7 local VPN adds ping &amp; heat</td>
-              <td class="good">Native Private DNS (0ms ping, 0% idle drain)</td>
-            </tr>
-            <tr>
-              <td><strong>Offline Videos &amp; Telegram</strong></td>
-              <td>DNS cannot inspect local files</td>
-              <td class="good">Offline Aegis Neural Vision Guard</td>
-            </tr>
-            <tr>
-              <td><strong>Strict UPI &amp; Banking Apps</strong></td>
-              <td>Blocks payments or forces uninstall</td>
-              <td class="good">3-Minute Auto-Restore Safe Pay Tile</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section>
-      <h2>2-Minute Android Setup (Via PC USB Helper)</h2>
-      <div class="steps">
-        <ol>
-          <li><strong>Set Up NextDNS:</strong> Create a free NextDNS profile with Pornography &amp; SafeSearch enabled, plus a duplicate Ad-Bypass profile.</li>
-          <li><strong>Prepare Android Phone:</strong> Temporarily remove Google/WhatsApp accounts and disable any cloned/dual apps for 60 seconds.</li>
-          <li><strong>Run One-Click USB Helper:</strong> Connect your Android phone to a Windows PC via USB and double-click <code>Setup-LockSight.bat</code> from the latest GitHub Release ZIP (or run the 4 manual ADB commands on Mac/Linux).</li>
-          <li><strong>Seal &amp; Lock:</strong> Sign back into your accounts, enter your NextDNS IDs inside LockSight, and tap <em>Seal &amp; Lock NextDNS Permanently</em>.</li>
-        </ol>
-      </div>
-    </section>
-
-    <footer>
-      <p>Built by <strong>Mohammed Irfan (<a href="https://github.com/Techie-irfu" target="_blank" rel="noopener noreferrer">@Techie-irfu</a>)</strong> • Licensed under GNU AGPL-3.0</p>
-      <p style="margin-top: 8px;">
-        <a href="https://github.com/Techie-irfu/LockSight/issues" target="_blank" rel="noopener noreferrer">Report an Issue</a> •
-        <a href="https://ko-fi.com/techieirfu" target="_blank" rel="noopener noreferrer">Support on Ko-fi</a>
-      </p>
-    </footer>
+<nav>
+  <div class="container nav-inner">
+    <a class="brand" href="#">
+      <svg width="32" height="32" viewBox="0 0 108 108" aria-hidden="true">
+        <path fill="#38BDF8" d="M54,10 L90,24 L90,56 C90,80 54,98 54,98 C54,98 18,80 18,56 L18,24 Z"/>
+        <path fill="#070B14" d="M30,52 C38,39 70,39 78,52 C70,65 38,65 30,52 Z"/>
+        <circle cx="54" cy="52" r="9" fill="#10B981"/>
+      </svg>
+      LockSight
+    </a>
+    <div class="nav-links">
+      <a href="#preview">Preview</a>
+      <a href="#features">Features</a>
+      <a href="#compare">Compare</a>
+      <a href="#setup">Setup</a>
+      <a href="#support">Support</a>
+    </div>
+    <a class="btn btn-primary" href="https://github.com/Techie-irfu/LockSight/releases/latest">Download v1.4.0</a>
   </div>
+</nav>
+
+<header class="hero container">
+  <div class="pill">v1.4.0 Live • Material 3 Redesign • No Account Removal Required</div>
+  <h1>The Android Content Shield Built for <span>Real Everyday Life</span></h1>
+  <p>
+    Stop bypassing your own blockers at 2 AM. LockSight seals technical loopholes at the Android Enterprise Device Owner level while keeping gaming ping at 0ms, UPI payments smooth, and your privacy 100% offline.
+  </p>
+  <div class="hero-actions">
+    <a class="btn btn-primary" href="https://github.com/Techie-irfu/LockSight/releases/latest">Download Latest Release</a>
+    <a class="btn btn-outline" href="https://github.com/Techie-irfu/LockSight">View Source on GitHub</a>
+  </div>
+  <div class="trust-strip">
+    <span>Android 11+ (API 30+)</span>
+    <span>•</span>
+    <span>100% Free &amp; Open Source (AGPL-3.0)</span>
+    <span>•</span>
+    <span>Zero Cloud Tracking</span>
+    <span>•</span>
+    <span>Zero VPN Battery Drain</span>
+  </div>
+</header>
+
+<section id="preview" class="container">
+  <div class="section-kicker">Material 3 Interface</div>
+  <h2 class="section-title">Clean 4-Tab Design Built in Jetpack Compose</h2>
+  <p class="section-sub">
+    Organized across Home, Shield, Vaults, and Zen with a live 8/8 protection ring, guided onboarding, and 10 interface languages including Arabic and Urdu RTL.
+  </p>
+  <div class="shots">
+    <div class="shot-card"><img src="https://raw.githubusercontent.com/Techie-irfu/LockSight/main/screenshots/home.jpg" alt="Home Dashboard" /><span>Home</span></div>
+    <div class="shot-card"><img src="https://raw.githubusercontent.com/Techie-irfu/LockSight/main/screenshots/shield.jpg" alt="Shield & AI Core" /><span>Shield</span></div>
+    <div class="shot-card"><img src="https://raw.githubusercontent.com/Techie-irfu/LockSight/main/screenshots/vaults.jpg" alt="Vaults & Focus" /><span>Vaults</span></div>
+    <div class="shot-card"><img src="https://raw.githubusercontent.com/Techie-irfu/LockSight/main/screenshots/zen.jpg" alt="Zen & Arcade" /><span>Zen</span></div>
+    <div class="shot-card"><img src="https://raw.githubusercontent.com/Techie-irfu/LockSight/main/screenshots/features.jpg" alt="Features & Playbook" /><span>Features</span></div>
+  </div>
+</section>
+
+<section id="features" class="container">
+  <div class="section-kicker">Multi-Layer Architecture</div>
+  <h2 class="section-title">Every Loophole Sealed Without Bricking Your Phone</h2>
+  <p class="section-sub">
+    Built from real daily testing across OnePlus, Samsung, Xiaomi, Vivo, iQOO, and Pixel devices.
+  </p>
+  <div class="grid-3">
+    <div class="card">
+      <span class="badge b-cyan">SETUP</span>
+      <h3>No-Account-Removal Activation</h3>
+      <p>Activate Enterprise Device Owner via our 1-click Windows script or directly on your phone with Shizuku while keeping your Google and WhatsApp accounts intact.</p>
+    </div>
+    <div class="card">
+      <span class="badge b-emerald">NETWORK</span>
+      <h3>Locked NextDNS &amp; 600k Free Rotation</h3>
+      <p>Locks Android's native Private DNS with 0ms gaming ping impact, rotates two free NextDNS accounts every 15 days, and adds 10m/30m/1h Ad-Wall Bypass plus Always-On DPI Splitting.</p>
+    </div>
+    <div class="card">
+      <span class="badge b-violet">OFFLINE AI</span>
+      <h3>Aegis Neural Core (NudeNet v3)</h3>
+      <p>100% offline 16 KB-aligned ONNX vision guard with 0% idle CPU, private-window protection, Telegram explicit bot blocking, and escalating timed app cooldowns (5m, 15m, 30m).</p>
+    </div>
+    <div class="card">
+      <span class="badge b-emerald">PAYMENTS</span>
+      <h3>Auto Safe Pay &amp; GPay Clean Launch</h3>
+      <p>Pauses Accessibility automatically while trusted UPI and banking apps are open and snaps back ON the instant you exit or trigger split-screen. Includes 1-tap Clean Launch from Quick Settings.</p>
+    </div>
+    <div class="card">
+      <span class="badge b-amber">FOCUS MODE</span>
+      <h3>Shorts, Reels &amp; Ironclad Focus Lock</h3>
+      <p>Blocks YouTube Shorts (Stock, Morphe, and ReVanced) and Instagram Reels while keeping DMs open, plus timed Ironclad Focus locks for distracting apps.</p>
+    </div>
+    <div class="card">
+      <span class="badge b-cyan">VAULTS &amp; EXIT</span>
+      <h3>OS Vaults &amp; Clock-Safe Removal</h3>
+      <p>Guards VPN, Creative Editors VPN, Multi-User/System Cloner, optional ADB, and DPC kernel switches behind cooldowns, with a clean 24h-72h Daytime removal button (zero factory reset).</p>
+    </div>
+  </div>
+</section>
+
+<section id="compare" class="container">
+  <div class="section-kicker">Honest Comparison</div>
+  <h2 class="section-title">How LockSight Differs From Ordinary Blockers</h2>
+  <p class="section-sub">Engineered for tech-savvy Android users who need genuine resistance without sacrificing daily usability.</p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+      <tr>
+        <th>Real-World Pain Point</th>
+        <th>Typical Blocker Apps</th>
+        <th>LockSight v1.4.0</th>
+      </tr>
+      </thead>
+      <tbody>
+      <tr>
+        <td>Uninstalling at 2 AM</td>
+        <td>Bypassed in 10s via Device Admin captcha</td>
+        <td>Uninstall &amp; Force-Stop locked by OS; clock-safe 24h / 48h / 72h Daytime removal</td>
+      </tr>
+      <tr>
+        <td>Gaming Ping &amp; Battery</td>
+        <td>24/7 local VPN adds ping spikes &amp; heat</td>
+        <td>Native Android Private DNS (0ms ping impact, 0% idle battery)</td>
+      </tr>
+      <tr>
+        <td>Strict UPI &amp; Banking Apps</td>
+        <td>Breaks GPay/Paytm or forces uninstall</td>
+        <td>Play Store installer flag + Auto Safe Pay + 1-tap Clean Launch tile</td>
+      </tr>
+      <tr>
+        <td>Offline Videos &amp; Telegram</td>
+        <td>DNS cannot inspect local files or encrypted chats</td>
+        <td>Offline Aegis ONNX AI + Private Window Shield + 3-strike timed app pause</td>
+      </tr>
+      <tr>
+        <td>Setup Friction</td>
+        <td>Factory reset or deleting all accounts</td>
+        <td>No-Account-Removal setup via Windows PC or on-device Shizuku</td>
+      </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="setup" class="container">
+  <div class="section-kicker">2-Minute Setup</div>
+  <h2 class="section-title">Two Easy Ways to Activate LockSight</h2>
+  <p class="section-sub">Keep all your User 0 Google and WhatsApp accounts signed in. Just delete any Dual/Clone Apps (User 999) before activating.</p>
+  <div class="grid-2">
+    <div class="card">
+      <div class="step-num">A</div>
+      <h3>1-Click Windows PC Installer (Recommended)</h3>
+      <p>Download <strong>LockSight-v1.4.0-Full-Installer-Windows.zip</strong>, extract it, enable USB Debugging and your brand's security toggle, connect via USB, and double-click <strong>Setup-LockSight.bat</strong>. Installs with the Play Store flag and activates Device Owner automatically.</p>
+    </div>
+    <div class="card">
+      <div class="step-num">B</div>
+      <h3>On-Device Setup via Shizuku (No PC)</h3>
+      <p>Install <strong>LockSight-v1.4.0-arm64-v8a.apk</strong> and <strong>Shizuku</strong>, pair Shizuku via Wireless Debugging in your notification shade, then tap <strong>Activate LockSight via Shizuku</strong> inside the Setup Wizard. Re-tags the Play Store flag automatically.</p>
+    </div>
+  </div>
+  <div class="callout">
+    <strong>Clean Removal Guaranteed:</strong> Signed Android release builds do not use <code>dpm remove-active-admin</code>. LockSight includes a built-in <strong>Remove Device Owner &amp; Uninstall</strong> card under Vaults that clears every lock, resets Private DNS to automatic, and releases Device Owner cleanly with zero factory reset.
+  </div>
+</section>
+
+<section id="support" class="container">
+  <div class="section-kicker">Community &amp; Support</div>
+  <h2 class="section-title">100% Free Forever, Supported by the Community</h2>
+  <p class="section-sub">
+    LockSight has no paywalls, no ads, and no telemetry. If it helped you break free or reclaim your focus, you can support ongoing development or contribute translations on GitHub.
+  </p>
+  <div class="hero-actions">
+    <a class="btn btn-emerald" href="https://ko-fi.com/techieirfu">Support on Ko-fi</a>
+    <a class="btn btn-outline" href="https://github.com/Techie-irfu/LockSight/issues">Report Bug / Suggest Feature</a>
+    <a class="btn btn-outline" href="mailto:locksight.dev@gmail.com">Email Developer</a>
+  </div>
+</section>
+
+<footer>
+  <div class="container">
+    <div class="footer-links">
+      <a href="https://github.com/Techie-irfu/LockSight">GitHub Repo</a>
+      <a href="https://github.com/Techie-irfu/LockSight/releases/latest">Releases</a>
+      <a href="https://github.com/Techie-irfu/LockSight/blob/main/LICENSE">GNU AGPL-3.0 License</a>
+    </div>
+    <p>Built by Mohammed Irfan (@Techie-irfu). Offline vision powered by NudeNet v3 and Microsoft ONNX Runtime.</p>
+  </div>
+</footer>
 </body>
 </html>
