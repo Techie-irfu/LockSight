@@ -7,6 +7,7 @@ import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
@@ -16,9 +17,13 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 
 /**
- * Lightweight foreground watcher that runs ONLY while a selected UPI/Banking app is open in Auto Safe Pay.
- * Uses 0% CPU the rest of the day. The exact split-second the user exits the payment app, turns off the
- * screen, opens Recents, or triggers Split-Screen/Floating Window, Accessibility flips right back ON!
+ * Lightweight foreground watcher that runs ONLY during an active Auto Safe Pay / Clean Launch session.
+ * Uses 0% CPU the rest of the day.
+ * - Filters UsageEvents strictly >= (startedAtMs - 300ms) so pre-launch Home Screen events
+ *   NEVER cause a split-second Accessibility ON/OFF flicker while GPay is opening!
+ * - Stays uninterrupted across GPay -> NPCI UPI PIN pad -> OEM Secure Keyboard / Biometrics.
+ * - Restores Accessibility cleanly when user exits to Home, opens another user app, triggers
+ *   split-screen with a second user app, locks screen, or hits the 5-minute safety ceiling.
  */
 class SafePayWatcherService : Service() {
 
@@ -32,32 +37,43 @@ class SafePayWatcherService : Service() {
     private var targetPkg: String = ""
     private var startedAtMs: Long = 0L
     private var targetSeenInForeground = false
-    private var lastNonTargetSystemTime = 0L
+    private var lastTransientOverlayTime = 0L
+    private var consecutiveExitPolls = 0
+    private var launcherPackages: Set<String> = emptySet()
 
     private val pollRunnable = object : Runnable {
         override fun run() {
             val now = System.currentTimeMillis()
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
 
-            // 1. Screen turned off or hard 5-minute safety cap reached -> restore immediately!
+            // 1. Screen turned off or hard 5-minute ceiling reached -> restore immediately
             if (!pm.isInteractive || (now - startedAtMs) >= PolicyController.SAFE_PAY_DURATION_MS) {
                 finishAndRestore()
                 return
             }
 
-            // 2. Check UsageEvents over the last 3.5 seconds
+            // Wait at least 1.6s after session start for GPay cold launch to settle before checking exits
+            val elapsedSinceStart = now - startedAtMs
+            if (elapsedSinceStart < 1600L) {
+                handler.postDelayed(this, 400L)
+                return
+            }
+
             val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
             if (usm == null) {
                 finishAndRestore()
                 return
             }
 
+            // CRITICAL FIX: Never inspect events older than (startedAtMs - 250ms) so the Home Launcher
+            // event from tapping the widget NEVER triggers a false exit & Accessibility flicker!
+            val windowStart = maxOf(startedAtMs - 250L, now - 6000L)
             var latestPkg: String? = null
             var latestTime = 0L
-            val recentNonSystemApps = HashSet<String>()
+            val recentUserLaunchableApps = HashSet<String>()
 
             try {
-                val events = usm.queryEvents(now - 3500L, now)
+                val events = usm.queryEvents(windowStart, now)
                 val ev = UsageEvents.Event()
                 while (events.hasNextEvent()) {
                     events.getNextEvent(ev)
@@ -70,15 +86,17 @@ class SafePayWatcherService : Service() {
                             latestTime = ev.timeStamp
                             latestPkg = p
                         }
-                        if (!isTransientSystemOverlay(p) && (now - ev.timeStamp) <= 1500L) {
-                            recentNonSystemApps.add(p)
+                        if ((now - ev.timeStamp) <= 1600L && isRealUserApp(p)) {
+                            recentUserLaunchableApps.add(p)
                         }
                     }
                 }
             } catch (_: Exception) {}
 
-            // 3. Split-screen / floating-window anti-loophole: if 2 distinct non-system apps are active together -> restore!
-            if (recentNonSystemApps.size >= 2 && recentNonSystemApps.any { it != targetPkg && it != packageName }) {
+            // 2. Split-screen anti-loophole: 2 distinct real user apps active together -> restore immediately
+            if (recentUserLaunchableApps.size >= 2 &&
+                recentUserLaunchableApps.any { it != targetPkg && it != packageName }
+            ) {
                 finishAndRestore()
                 return
             }
@@ -87,50 +105,110 @@ class SafePayWatcherService : Service() {
                 when {
                     latestPkg == targetPkg -> {
                         targetSeenInForeground = true
-                        lastNonTargetSystemTime = 0L
+                        lastTransientOverlayTime = 0L
+                        consecutiveExitPolls = 0
                     }
-                    isTransientSystemOverlay(latestPkg) -> {
-                        // Allow brief biometric prompt, PIN screen, or SMS autofill up to 10s
-                        if (lastNonTargetSystemTime == 0L) lastNonTargetSystemTime = now
-                        if (now - lastNonTargetSystemTime > 10_000L) {
+                    isHomeLauncher(latestPkg) -> {
+                        // Only count Home as an exit if it happened AFTER GPay was seen (or >5s after launch)
+                        if (targetSeenInForeground || elapsedSinceStart > 5000L) {
+                            consecutiveExitPolls++
+                            if (consecutiveExitPolls >= 2) {
+                                finishAndRestore()
+                                return
+                            }
+                        }
+                    }
+                    isPaymentOrSystemHelper(latestPkg) -> {
+                        // NPCI UPI PIN pad, OEM Secure Keyboard, Biometric/Keyguard prompt, GMS auth
+                        consecutiveExitPolls = 0
+                        if (lastTransientOverlayTime == 0L) lastTransientOverlayTime = now
+                        if (now - lastTransientOverlayTime > 60_000L) {
                             finishAndRestore()
                             return
                         }
                     }
-                    latestPkg == packageName && (now - startedAtMs) < 3000L -> {
-                        // Grace period while Clean Launch transitions from LockSight to GPay
+                    latestPkg == packageName && elapsedSinceStart < 4500L -> {
+                        consecutiveExitPolls = 0
                     }
                     else -> {
-                        // User switched to Home, Recents, Browser, Gallery, or any other app -> restore immediately!
-                        if (targetSeenInForeground || (now - startedAtMs) > 3500L) {
+                        // Another real user app (floating Settings, Video Player, Gallery, Browser) -> restore immediately!
+                        if (targetSeenInForeground || elapsedSinceStart > 2200L) {
                             finishAndRestore()
                             return
                         }
                     }
                 }
-            } else if (!targetSeenInForeground && (now - startedAtMs) > 8000L) {
-                // Target app never opened -> restore cleanly
+            } else if (!targetSeenInForeground && elapsedSinceStart > 12_000L) {
                 finishAndRestore()
                 return
             }
 
-            handler.postDelayed(this, 400L)
+            handler.postDelayed(this, 450L)
         }
     }
 
-    private fun isTransientSystemOverlay(pkg: String): Boolean {
+    private fun resolveHomeLaunchers(): Set<String> {
+        return try {
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            packageManager.queryIntentActivities(homeIntent, PackageManager.MATCH_ALL)
+                .map { it.activityInfo.packageName }
+                .toSet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun isHomeLauncher(pkg: String): Boolean {
         val lower = pkg.lowercase()
-        return lower == "android" ||
+        return launcherPackages.contains(pkg) ||
+                lower.contains("launcher") ||
+                lower.contains("trebuchet")
+    }
+
+    private fun isRealUserApp(pkg: String): Boolean {
+        if (pkg == packageName || isHomeLauncher(pkg) || isPaymentOrSystemHelper(pkg)) return false
+        return try {
+            packageManager.getLaunchIntentForPackage(pkg) != null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isPaymentOrSystemHelper(pkg: String): Boolean {
+        if (isHomeLauncher(pkg) || pkg == "com.android.settings") return false
+        val lower = pkg.lowercase()
+        val knownHelper = lower == "android" ||
                 lower == "com.android.systemui" ||
+                lower.contains("npci") ||
+                lower.contains("securitykeyboard") ||
+                lower.contains("securekeyboard") ||
+                lower.contains("safeinput") ||
+                lower.contains("secureinput") ||
+                lower.contains("securepay") ||
+                lower.contains("payguard") ||
+                lower.contains("paymentprotection") ||
                 lower.contains("biometric") ||
                 lower.contains("keyguard") ||
+                lower.contains("fingerprint") ||
+                lower.contains("faceunlock") ||
                 lower.contains("permissioncontroller") ||
                 lower.contains("inputmethod") ||
                 lower.contains("gboard") ||
+                lower.contains("swiftkey") ||
                 lower.contains("keyboard") ||
                 lower.contains("autofill") ||
                 lower.contains("com.google.android.gms") ||
-                lower.contains("npci")
+                lower.contains("com.google.android.gsf") ||
+                lower.contains("oplus.safecenter") ||
+                lower.contains("coloros.safecenter") ||
+                lower.contains("oplus.pay")
+        if (knownHelper) return true
+
+        return try {
+            packageManager.getLaunchIntentForPackage(pkg) == null
+        } catch (_: Exception) {
+            false
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -140,13 +218,15 @@ class SafePayWatcherService : Service() {
             return START_NOT_STICKY
         }
 
+        launcherPackages = resolveHomeLaunchers()
         startedAtMs = System.currentTimeMillis()
         targetSeenInForeground = false
-        lastNonTargetSystemTime = 0L
+        lastTransientOverlayTime = 0L
+        consecutiveExitPolls = 0
 
         startForegroundNotification()
         handler.removeCallbacks(pollRunnable)
-        handler.postDelayed(pollRunnable, 450L)
+        handler.postDelayed(pollRunnable, 900L)
         return START_NOT_STICKY
     }
 
@@ -164,7 +244,7 @@ class SafePayWatcherService : Service() {
         val notif = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
             .setContentTitle("LockSight Auto Safe Pay Active")
-            .setContentText("Protection will resume automatically the moment you leave your payment app.")
+            .setContentText("UPI PIN & payment screens are uninterrupted. Protection resumes when you exit.")
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()

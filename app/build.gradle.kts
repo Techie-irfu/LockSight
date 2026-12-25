@@ -14,8 +14,8 @@ android {
         applicationId = "com.locksight.guard"
         minSdk = 29
         targetSdk = 37
-        versionCode = 6
-        versionName = "1.4.0"
+        versionCode = 7
+        versionName = "1.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -83,11 +83,14 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
 
-// Shizuku (On-Device No-PC Activation)
+    // Shizuku (On-Device No-PC Activation)
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
 
-// 16 KB-Aligned Microsoft ONNX Runtime (Zero Kotlin metadata mismatch)
+    // Zero-Backend Daily Feed Notifications (WorkManager)
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
+
+    // 16 KB-Aligned Microsoft ONNX Runtime (Zero Kotlin metadata mismatch)
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.21.1")
 
     // Testing Dependencies

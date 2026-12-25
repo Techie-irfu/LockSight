@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
     <uses-permission
         android:name="android.permission.WRITE_SECURE_SETTINGS"
         tools:ignore="ProtectedPermissions" />
@@ -23,7 +24,22 @@
         </intent>
         <intent>
             <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.APP_BROWSER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.DIAL" />
+            <data android:scheme="tel" />
+        </intent>
+        <intent>
+            <action android:name="com.android.phone.EmergencyDialer.DIAL" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="upi" />
         </intent>
         <intent>
             <action android:name="android.intent.action.VIEW" />
@@ -79,6 +95,16 @@
             </intent-filter>
         </activity>
 
+        <!-- Task-Isolated Transparent Activity for Payment App Widget Launches -->
+        <activity
+            android:name=".QuickActionActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:taskAffinity="com.locksight.guard.quickaction"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <receiver
             android:name=".AdminReceiver"
             android:exported="true"
@@ -92,7 +118,37 @@
                 <action android:name="com.locksight.guard.ACTION_SAFE_PAY_EXPIRED" />
                 <action android:name="com.locksight.guard.ACTION_SELF_HEAL_ACCESSIBILITY" />
                 <action android:name="com.locksight.guard.ACTION_UNSUSPEND_STRIKE_APP" />
+                <action android:name="com.locksight.guard.ACTION_COOLDOWN_ALARM" />
             </intent-filter>
+        </receiver>
+
+        <!-- Home Screen Widget 1: Direct Individual Payment App Clean Launcher (Up to 6 Apps) -->
+        <receiver
+            android:name=".SafePayWidgetProvider"
+            android:exported="true"
+            android:label="LockSight Safe Pay">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.locksight.guard.REFRESH_SAFE_PAY_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_safe_pay_info" />
+        </receiver>
+
+        <!-- Home Screen Widget 2: Quick Controls (Zero-Launch Ad-Wall & DPI Broadcasts) -->
+        <receiver
+            android:name=".QuickControlsWidgetProvider"
+            android:exported="true"
+            android:label="LockSight Quick Controls">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.locksight.guard.BROADCAST_WIDGET_AD_WALL" />
+                <action android:name="com.locksight.guard.BROADCAST_WIDGET_DPI" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_quick_controls_info" />
         </receiver>
 
         <service
@@ -125,7 +181,6 @@
             </intent-filter>
         </service>
 
-        <!-- Shizuku Binder Provider for No-PC On-Device Activation -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku"
@@ -134,7 +189,6 @@
             android:multiprocess="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
-        <!-- Quick Settings Tile 1: 15-Min Ad-Gated Link Bypass -->
         <service
             android:name=".AdBypassTileService"
             android:exported="true"
@@ -146,7 +200,6 @@
             </intent-filter>
         </service>
 
-        <!-- Quick Settings Tile 2: Local DPI Packet Fragmentation -->
         <service
             android:name=".DpiTileService"
             android:exported="true"
@@ -158,7 +211,6 @@
             </intent-filter>
         </service>
 
-        <!-- Quick Settings Tile 3: Safe Payment Mode -->
         <service
             android:name=".SafePaymentTileService"
             android:exported="true"

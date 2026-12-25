@@ -1,5 +1,6 @@
 package com.locksight.guard
 
+import android.app.ActivityManager
 import android.app.AlarmManager
 import android.app.AppOpsManager
 import android.app.NotificationChannel
@@ -21,9 +22,13 @@ import android.os.Process
 import android.os.SystemClock
 import android.os.UserManager
 import android.provider.Settings
+import android.telecom.TelecomManager
 import androidx.core.app.NotificationCompat
 import org.json.JSONArray
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Calendar
+import kotlin.math.abs
 
 object PolicyController {
     private const val PREFS = "locksight_prefs"
@@ -31,27 +36,30 @@ object PolicyController {
     const val ACTION_SAFE_PAY_EXPIRED = "com.locksight.guard.ACTION_SAFE_PAY_EXPIRED"
     const val ACTION_SELF_HEAL_ACCESSIBILITY = "com.locksight.guard.ACTION_SELF_HEAL_ACCESSIBILITY"
     const val ACTION_UNSUSPEND_STRIKE_APP = "com.locksight.guard.ACTION_UNSUSPEND_STRIKE_APP"
+    const val ACTION_COOLDOWN_ALARM = "com.locksight.guard.ACTION_COOLDOWN_ALARM"
 
     const val SAFE_PAY_DURATION_MS = 5 * 60 * 1000L
     private const val SAFE_PAY_WINDOW_MS = 20 * 60 * 1000L
     private const val SAFE_PAY_COOLDOWN_MS = 5 * 60 * 1000L
 
+    private const val REQ_ALARM_AI = 3102
+    private const val REQ_ALARM_VPN = 3103
+    private const val REQ_ALARM_ADB = 3105
+    private const val REQ_ALARM_MULTI = 3113
+    private const val REQ_ALARM_REMOVE_DO = 3115
+
     private val timerHandler = Handler(Looper.getMainLooper())
     private var adBypassRunnable: Runnable? = null
     private var safePayAutoRestoreRunnable: Runnable? = null
-    private var aiCooldownRunnable: Runnable? = null
-    private var fullVpnCountdownRunnable: Runnable? = null
     private var fullVpnWindowRunnable: Runnable? = null
-    private var adbCountdownRunnable: Runnable? = null
     private var adbWindowRunnable: Runnable? = null
-    private var multiUserCountdownRunnable: Runnable? = null
     private var multiUserWindowRunnable: Runnable? = null
-    private var removeDoCountdownRunnable: Runnable? = null
 
     @Volatile private var cachedBrowsers: Set<String>? = null
     @Volatile private var cachedEligibleGames: List<Pair<String, String>>? = null
     @Volatile private var cachedEligibleBanks: List<Pair<String, String>>? = null
     @Volatile private var cachedStrictPayments: List<Pair<String, String>>? = null
+    @Volatile private var networkTimeSyncInProgress = false
 
     private val appStrikeTimestamps = HashMap<String, MutableList<Long>>()
 
@@ -81,7 +89,6 @@ object PolicyController {
         "com.vivaldi.browser", "com.kiwibrowser.browser", "org.cromite.cromite", "org.chromium.chrome"
     )
 
-    // Explicit root terms that can NEVER be added to Safe Study / Work Whitelist (prevents loophole!)
     private val FORBIDDEN_WHITELIST_ROOTS = setOf(
         "porn", "pornhub", "xvideos", "xnxx", "xhamster", "xxx", "nude", "nudes", "naked",
         "sex", "anal", "vagina", "pussy", "boobs", "cock", "dick", "blowjob", "handjob",
@@ -100,6 +107,236 @@ object PolicyController {
 
     fun isDeviceOwner(ctx: Context): Boolean = dpm(ctx).isDeviceOwnerApp(ctx.packageName)
 
+    // --- DOZE-SAFE ALARM ENGINE (WAKES ON TIME EVEN WHILE PHONE SLEEPS ON DESK, 0% IDLE CPU) ---
+    private fun toggleAlarmReqCode(key: String): Int = 3200 + (key.hashCode() and 0x3FF)
+
+    private fun scheduleCooldownAlarm(
+        ctx: Context,
+        delayMs: Long,
+        reqCode: Int,
+        checkKey: String,
+        title: String,
+        message: String,
+        notifId: Int,
+        navTab: String?,
+        navCard: String?
+    ) {
+        try {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val intent = Intent(ctx, AdminReceiver::class.java).apply {
+                action = ACTION_COOLDOWN_ALARM
+                putExtra("check_key", checkKey)
+                putExtra("title", title)
+                putExtra("message", message)
+                putExtra("notif_id", notifId)
+                if (navTab != null) putExtra("nav_tab", navTab)
+                if (navCard != null) putExtra("nav_card", navCard)
+            }
+            val pending = PendingIntent.getBroadcast(
+                ctx, reqCode, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val triggerAtElapsed = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(1000L)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsed, pending)
+            } else {
+                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsed, pending)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun cancelCooldownAlarm(ctx: Context, reqCode: Int) {
+        try {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val intent = Intent(ctx, AdminReceiver::class.java).apply { action = ACTION_COOLDOWN_ALARM }
+            val pending = PendingIntent.getBroadcast(
+                ctx, reqCode, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            am.cancel(pending)
+        } catch (_: Exception) {}
+    }
+
+    fun handleCooldownAlarmFired(ctx: Context, intent: Intent) {
+        val checkKey = intent.getStringExtra("check_key") ?: return
+        val title = intent.getStringExtra("title") ?: return
+        val message = intent.getStringExtra("message") ?: return
+        val notifId = intent.getIntExtra("notif_id", 1300)
+        val navTab = intent.getStringExtra("nav_tab")
+        val navCard = intent.getStringExtra("nav_card")
+        val p = prefs(ctx)
+
+        val shouldFire = when {
+            checkKey.startsWith("toggle:") -> {
+                val key = checkKey.removePrefix("toggle:")
+                p.getLong("cd_wall_$key", 0L) > 0L && getToggleCooldownRemainingMs(ctx, key) <= 5000L
+            }
+            checkKey == "ai" -> p.getLong("ai_cooldown_ready_at", 0L) > 0L && getTrustedCurrentTimeMs(ctx) >= p.getLong("ai_cooldown_ready_at", 0L) - 5000L
+            checkKey == "vpn" -> p.getLong("full_vpn_ready_at", 0L) > 0L && getTrustedCurrentTimeMs(ctx) >= p.getLong("full_vpn_ready_at", 0L) - 5000L
+            checkKey == "adb" -> p.getLong("adb_ready_at", 0L) > 0L && getTrustedCurrentTimeMs(ctx) >= p.getLong("adb_ready_at", 0L) - 5000L
+            checkKey == "multi" -> p.getLong("multi_user_ready_at", 0L) > 0L && getTrustedCurrentTimeMs(ctx) >= p.getLong("multi_user_ready_at", 0L) - 5000L
+            checkKey == "remove_do" -> p.getLong("remove_do_ready_at", 0L) > 0L && getRemoveDoRemainingMs(ctx) <= 5000L
+            else -> true
+        }
+
+        if (shouldFire) {
+            sendTimerNotification(ctx, title, message, notifId, navTab = navTab, navCard = navCard)
+        }
+    }
+
+    /** Re-arms any in-progress cooldown alarms cleanly after a phone reboot. */
+    fun reschedulePendingCooldownAlarmsAfterBoot(ctx: Context) {
+        val appCtx = ctx.applicationContext
+        val p = prefs(appCtx)
+        val now = getTrustedCurrentTimeMs(appCtx)
+
+        val toggleMeta = listOf(
+            "aegis_private_shield" to "Private Window & Incognito Shield",
+            "aegis_escalating_suspend" to "Escalating Timed App Cooldown",
+            "focus_yt_shorts" to "Block YouTube Shorts",
+            "focus_ig_reels" to "Block Instagram Reels",
+            "dpc_${UserManager.DISALLOW_CONFIG_DATE_TIME}" to "Lock Date & Time Settings",
+            "dpc_${UserManager.DISALLOW_SAFE_BOOT}" to "Block Android Safe Mode Boot",
+            "dpc_${UserManager.DISALLOW_FACTORY_RESET}" to "Block Settings Factory Reset",
+            "dpc_${UserManager.DISALLOW_INSTALL_APPS}" to "Strict Block: New App Installs"
+        )
+        for ((key, label) in toggleMeta) {
+            val wall = p.getLong("cd_wall_$key", 0L)
+            if (wall > 0L) {
+                val rem = (wall - now).coerceAtLeast(5000L)
+                val (tab, card) = resolveDestinationForToggleKey(key)
+                val msg = if (requiresDaylightForToggle(key))
+                    "Your cooldown finished. Tap to open LockSight during Daylight (7 AM - 6 PM) and turn off $label."
+                else
+                    "Your cooldown finished. Tap to open $label and turn it off."
+                scheduleCooldownAlarm(
+                    appCtx, rem, toggleAlarmReqCode(key), "toggle:$key",
+                    "$label Unlock Ready", msg, 1300 + (key.hashCode() and 0x7F), tab, card
+                )
+            }
+        }
+
+        val vpnReady = p.getLong("full_vpn_ready_at", 0L)
+        if (vpnReady > now) {
+            val hrs = p.getInt("full_vpn_countdown_hours", 6)
+            scheduleCooldownAlarm(appCtx, vpnReady - now, REQ_ALARM_VPN, "vpn", "Full VPN Access Ready", "Your $hrs-hour VPN countdown is complete. Activate during Daylight (7 AM - 6 PM).", 1003, "VAULTS", "VPN")
+        }
+        val adbReady = p.getLong("adb_ready_at", 0L)
+        if (adbReady > now) {
+            val hrs = p.getInt("adb_countdown_hours", 6)
+            scheduleCooldownAlarm(appCtx, adbReady - now, REQ_ALARM_ADB, "adb", "ADB Unlock Window Ready", "Your $hrs-hour ADB countdown finished. Activate during Daylight (7 AM - 6 PM).", 1005, "VAULTS", "ADB")
+        }
+        val multiReady = p.getLong("multi_user_ready_at", 0L)
+        if (multiReady > now) {
+            val hrs = p.getInt("multi_user_countdown_hours", 6)
+            scheduleCooldownAlarm(appCtx, multiReady - now, REQ_ALARM_MULTI, "multi", "Multi-User / Cloner Unlock Ready", "Your $hrs-hour countdown finished. Activate during Daylight (7 AM - 6 PM).", 1013, "VAULTS", "MULTI_USER")
+        }
+        val remDoReady = p.getLong("remove_do_ready_at", 0L)
+        if (remDoReady > now) {
+            val hrs = p.getInt("remove_do_countdown_hours", 48)
+            scheduleCooldownAlarm(appCtx, remDoReady - now, REQ_ALARM_REMOVE_DO, "remove_do", "Device Owner Removal Ready", "Your $hrs-hour countdown finished. Tap to confirm during Daylight (7 AM - 6 PM).", 1015, "VAULTS", "REMOVE_DO")
+        }
+    }
+
+    // --- ZERO-COST INTERNET NETWORK TIME GUARD ---
+    fun syncTrustedNetworkTimeAsync(ctx: Context, onComplete: ((Boolean) -> Unit)? = null) {
+        if (networkTimeSyncInProgress) {
+            onComplete?.invoke(hasVerifiedNetworkTimeThisBoot(ctx))
+            return
+        }
+        networkTimeSyncInProgress = true
+        val appCtx = ctx.applicationContext
+        Thread {
+            val endpoints = listOf(
+                "https://clients3.google.com/generate_204",
+                "https://www.google.com/generate_204",
+                "https://1.1.1.1/"
+            )
+            var verifiedUtc = 0L
+            for (urlStr in endpoints) {
+                try {
+                    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "HEAD"
+                        connectTimeout = 5000
+                        readTimeout = 5000
+                        useCaches = false
+                    }
+                    conn.connect()
+                    val serverDate = conn.date
+                    conn.disconnect()
+                    if (serverDate > 1_700_000_000_000L) {
+                        verifiedUtc = serverDate
+                        break
+                    }
+                } catch (_: Exception) {}
+            }
+
+            if (verifiedUtc > 0L) {
+                prefs(appCtx).edit()
+                    .putLong("net_time_anchor_utc", verifiedUtc)
+                    .putLong("net_time_anchor_elapsed", SystemClock.elapsedRealtime())
+                    .putInt("net_time_anchor_boot", getBootCount(appCtx))
+                    .apply()
+            }
+            networkTimeSyncInProgress = false
+            timerHandler.post { onComplete?.invoke(verifiedUtc > 0L) }
+        }.start()
+    }
+
+    fun hasVerifiedNetworkTimeThisBoot(ctx: Context): Boolean {
+        val p = prefs(ctx)
+        return p.getLong("net_time_anchor_utc", 0L) > 0L &&
+                p.getInt("net_time_anchor_boot", -1) == getBootCount(ctx)
+    }
+
+    fun getTrustedCurrentTimeMs(ctx: Context): Long {
+        val p = prefs(ctx)
+        val anchorUtc = p.getLong("net_time_anchor_utc", 0L)
+        val anchorElapsed = p.getLong("net_time_anchor_elapsed", 0L)
+        val anchorBoot = p.getInt("net_time_anchor_boot", -1)
+        if (anchorUtc > 0L && anchorBoot == getBootCount(ctx)) {
+            val delta = (SystemClock.elapsedRealtime() - anchorElapsed).coerceAtLeast(0L)
+            return anchorUtc + delta
+        }
+        return System.currentTimeMillis()
+    }
+
+    fun isLocalClockTampered(ctx: Context): Boolean {
+        if (!hasVerifiedNetworkTimeThisBoot(ctx)) return false
+        return abs(System.currentTimeMillis() - getTrustedCurrentTimeMs(ctx)) > 5 * 60 * 1000L
+    }
+
+    // --- CLOUD DAILY FEED PARSER ---
+    fun getCloudDailyReminders(ctx: Context): List<SpiritualReminder> {
+        val raw = prefs(ctx).getString("cached_cloud_daily_feed", "") ?: ""
+        if (!raw.startsWith("[")) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<SpiritualReminder>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val tagsArr = obj.optJSONArray("tags")
+                val tags = mutableListOf<String>()
+                if (tagsArr != null) {
+                    for (t in 0 until tagsArr.length()) tags.add(tagsArr.optString(t))
+                }
+                list.add(
+                    SpiritualReminder(
+                        tradition = obj.optString("tradition", "Universal"),
+                        categoryBadge = obj.optString("categoryBadge", "CLOUD REFLECTION"),
+                        title = obj.optString("title", "Daily Reflection"),
+                        arabicOrOriginal = obj.optString("arabicOrOriginal", ""),
+                        quote = obj.optString("quote", ""),
+                        source = obj.optString("source", ""),
+                        actionStep = obj.optString("actionStep", ""),
+                        tags = tags.ifEmpty { listOf("Daily Feed") }
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     fun restoreConsumerDefaults(ctx: Context) {
         if (!isDeviceOwner(ctx)) return
         val dpm = dpm(ctx)
@@ -110,9 +347,7 @@ object PolicyController {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
-                if (!dpm.isBackupServiceEnabled(admin)) {
-                    dpm.setBackupServiceEnabled(admin, true)
-                }
+                if (!dpm.isBackupServiceEnabled(admin)) dpm.setBackupServiceEnabled(admin, true)
             } catch (_: Exception) {}
         }
         try { dpm.clearUserRestriction(admin, UserManager.DISALLOW_BLUETOOTH_SHARING) } catch (_: Exception) {}
@@ -135,18 +370,13 @@ object PolicyController {
         return try {
             dpm(ctx).setAlwaysOnVpnPackage(admin(ctx), if (enable) ctx.packageName else null, false)
             true
-        } catch (_: Exception) {
-            false
-        }
+        } catch (_: Exception) { false }
     }
 
     fun syncSealStateWithDeviceOwner(ctx: Context) {
         val p = prefs(ctx)
         if (!isDeviceOwner(ctx) && (p.getBoolean("system_sealed", false) || p.getBoolean("acc2_sealed", false))) {
-            p.edit()
-                .putBoolean("system_sealed", false)
-                .putBoolean("acc2_sealed", false)
-                .apply()
+            p.edit().putBoolean("system_sealed", false).putBoolean("acc2_sealed", false).apply()
         }
     }
 
@@ -164,9 +394,7 @@ object PolicyController {
         if (!isDeviceOwner(ctx)) return false
         return try {
             dpm(ctx).getUserRestrictions(admin(ctx)).getBoolean(UserManager.DISALLOW_CONFIG_PRIVATE_DNS, false)
-        } catch (_: Exception) {
-            isSystemSealed(ctx)
-        }
+        } catch (_: Exception) { isSystemSealed(ctx) }
     }
 
     fun isVpnLocked(ctx: Context): Boolean {
@@ -175,27 +403,19 @@ object PolicyController {
             val dpmFlag = dpm(ctx).getUserRestrictions(admin(ctx)).getBoolean(UserManager.DISALLOW_CONFIG_VPN, false)
             val um = ctx.getSystemService(Context.USER_SERVICE) as UserManager
             dpmFlag || um.hasUserRestriction(UserManager.DISALLOW_CONFIG_VPN)
-        } catch (_: Exception) {
-            false
-        }
+        } catch (_: Exception) { false }
     }
 
     fun isAdbLocked(ctx: Context): Boolean {
         if (!isDeviceOwner(ctx)) return false
         return try {
             dpm(ctx).getUserRestrictions(admin(ctx)).getBoolean(UserManager.DISALLOW_DEBUGGING_FEATURES, false)
-        } catch (_: Exception) {
-            false
-        }
+        } catch (_: Exception) { false }
     }
 
     fun isUninstallBlocked(ctx: Context): Boolean {
         if (!isDeviceOwner(ctx)) return false
-        return try {
-            dpm(ctx).isUninstallBlocked(admin(ctx), ctx.packageName)
-        } catch (_: Exception) {
-            false
-        }
+        return try { dpm(ctx).isUninstallBlocked(admin(ctx), ctx.packageName) } catch (_: Exception) { false }
     }
 
     fun isAccessibilityServiceEnabled(ctx: Context): Boolean {
@@ -206,10 +426,8 @@ object PolicyController {
         return enabledServices.contains(ctx.packageName, ignoreCase = true)
     }
 
-    fun isCustomDnsSaved(ctx: Context): Boolean {
-        val saved = prefs(ctx).getString("acc1_main", "") ?: ""
-        return saved.isNotBlank()
-    }
+    fun isCustomDnsSaved(ctx: Context): Boolean =
+        (prefs(ctx).getString("acc1_main", "") ?: "").isNotBlank()
 
     fun hasWriteSecureSettings(ctx: Context): Boolean =
         ctx.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
@@ -224,16 +442,25 @@ object PolicyController {
                 appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), ctx.packageName)
             }
             mode == AppOpsManager.MODE_ALLOWED
-        } catch (_: Exception) {
-            false
-        }
+        } catch (_: Exception) { false }
     }
 
-    // --- UNIVERSAL COOLDOWN ENGINE FOR PROTECTED TOGGLES (AEGIS 3H, FOCUS 10M-1H, DPC 1H-3H) ---
+    // --- UNIVERSAL COOLDOWN ENGINE (DOZE-SAFE ALARMMANAGER + DIRECT CARD DEEP-LINKING) ---
+    fun requiresDaylightForToggle(key: String): Boolean =
+        key == "dpc_${UserManager.DISALLOW_CONFIG_DATE_TIME}" || key == "dpc_${UserManager.DISALLOW_SAFE_BOOT}"
+
+    private fun resolveDestinationForToggleKey(key: String): Pair<String, String> = when {
+        key.startsWith("aegis_") -> "SHIELD" to "AEGIS"
+        key.startsWith("focus_") -> "VAULTS" to "FOCUS"
+        key.startsWith("dpc_") -> "VAULTS" to "DPC"
+        else -> "VAULTS" to "FOCUS"
+    }
+
     fun startToggleOffCooldown(ctx: Context, key: String, durationMinutes: Int, label: String): String {
         val appCtx = ctx.applicationContext
         val durationMs = durationMinutes * 60 * 1000L
-        val readyAt = System.currentTimeMillis() + durationMs
+        val trustedNow = getTrustedCurrentTimeMs(appCtx)
+        val readyAt = trustedNow + durationMs
         val elapsedReadyAt = SystemClock.elapsedRealtime() + durationMs
 
         prefs(appCtx).edit()
@@ -243,52 +470,70 @@ object PolicyController {
             .putInt("cd_mins_$key", durationMinutes)
             .commit()
 
-        timerHandler.postDelayed({
-            if (isToggleCooldownReady(appCtx, key)) {
-                sendTimerNotification(
-                    appCtx,
-                    "$label Unlock Ready",
-                    "Your cooldown finished. Open LockSight to turn off $label.",
-                    1300 + (key.hashCode() and 0x7F)
-                )
-            }
-        }, durationMs + 1000L)
+        val (navTab, navCard) = resolveDestinationForToggleKey(key)
+        val msg = if (requiresDaylightForToggle(key))
+            "Your cooldown finished. Tap to open LockSight during Daylight (7 AM - 6 PM) and turn off $label."
+        else
+            "Your cooldown finished. Tap to open $label and turn it off."
+
+        scheduleCooldownAlarm(
+            ctx = appCtx,
+            delayMs = durationMs + 500L,
+            reqCode = toggleAlarmReqCode(key),
+            checkKey = "toggle:$key",
+            title = "$label Unlock Ready",
+            message = msg,
+            notifId = 1300 + (key.hashCode() and 0x7F),
+            navTab = navTab,
+            navCard = navCard
+        )
 
         val timeText = if (durationMinutes >= 60) "${durationMinutes / 60}h" else "${durationMinutes}m"
         return "$timeText cooldown started to turn off $label."
     }
 
     fun cancelToggleCooldown(ctx: Context, key: String, label: String): String {
-        prefs(ctx).edit()
-            .remove("cd_wall_$key")
-            .remove("cd_elap_$key")
-            .remove("cd_boot_$key")
-            .remove("cd_mins_$key")
-            .commit()
+        clearToggleCooldown(ctx, key)
         return "Cancelled unlock timer for $label."
     }
 
     fun getToggleCooldownRemainingMs(ctx: Context, key: String): Long {
         val p = prefs(ctx)
-        val wallReady = p.getLong("cd_wall_$key", 0L)
-        if (wallReady == 0L) return 0L
-        val wallRem = (wallReady - System.currentTimeMillis()).coerceAtLeast(0L)
+        val targetUtc = p.getLong("cd_wall_$key", 0L)
+        if (targetUtc == 0L) return 0L
+
         val startBoot = p.getInt("cd_boot_$key", -1)
         val elapReady = p.getLong("cd_elap_$key", 0L)
         return if (startBoot == getBootCount(ctx) && elapReady > 0L) {
-            maxOf(wallRem, (elapReady - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+            (elapReady - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
         } else {
-            wallRem
+            (targetUtc - getTrustedCurrentTimeMs(ctx)).coerceAtLeast(0L)
         }
     }
 
     fun isToggleCooldownRunning(ctx: Context, key: String): Boolean =
         prefs(ctx).getLong("cd_wall_$key", 0L) > 0L && getToggleCooldownRemainingMs(ctx, key) > 0L
 
-    fun isToggleCooldownReady(ctx: Context, key: String): Boolean =
-        prefs(ctx).getLong("cd_wall_$key", 0L) > 0L && getToggleCooldownRemainingMs(ctx, key) == 0L
+    fun isToggleCooldownReady(ctx: Context, key: String): Boolean {
+        val p = prefs(ctx)
+        if (p.getLong("cd_wall_$key", 0L) == 0L) return false
+        if (getToggleCooldownRemainingMs(ctx, key) > 0L) return false
+        val mins = p.getInt("cd_mins_$key", 0)
+        val rebooted = p.getInt("cd_boot_$key", -1) != getBootCount(ctx)
+        if (mins >= 720 && rebooted && !hasVerifiedNetworkTimeThisBoot(ctx)) {
+            syncTrustedNetworkTimeAsync(ctx)
+            return false
+        }
+        return true
+    }
+
+    fun canTurnOffToggleNow(ctx: Context, key: String): Boolean {
+        if (!isToggleCooldownReady(ctx, key)) return false
+        return if (requiresDaylightForToggle(key)) isDaylightWindow(ctx) else true
+    }
 
     fun clearToggleCooldown(ctx: Context, key: String) {
+        cancelCooldownAlarm(ctx.applicationContext, toggleAlarmReqCode(key))
         prefs(ctx).edit()
             .remove("cd_wall_$key")
             .remove("cd_elap_$key")
@@ -297,7 +542,7 @@ object PolicyController {
             .commit()
     }
 
-    // --- DOMAIN, KEYWORD & LOOPHOLE-PROOF SAFE WHITELIST MANAGEMENT ---
+    // --- DOMAIN, KEYWORD & LOOPHOLE-PROOF SAFE WHITELIST ---
     fun getCustomBlockedDomains(ctx: Context): Set<String> =
         prefs(ctx).getStringSet("custom_blocked_domains", emptySet()) ?: emptySet()
 
@@ -312,7 +557,6 @@ object PolicyController {
     fun addCustomSafeWhitelistWord(ctx: Context, rawWord: String): String {
         val cleaned = rawWord.trim().lowercase()
         if (cleaned.length < 4) return "Enter a specific safe word (at least 4 characters)."
-        // Reject raw explicit words or multi-word explicit phrases so Safe Whitelist can never be misused!
         val words = cleaned.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
         if (FORBIDDEN_WHITELIST_ROOTS.contains(cleaned) ||
             words.any { FORBIDDEN_WHITELIST_ROOTS.contains(it) } ||
@@ -325,9 +569,7 @@ object PolicyController {
         }
         val p = prefs(ctx)
         val updated = (p.getStringSet("custom_safe_whitelist", emptySet()) ?: emptySet()).toMutableSet()
-        if (updated.contains(cleaned)) {
-            return "'$cleaned' is already in your Safe Whitelist."
-        }
+        if (updated.contains(cleaned)) return "'$cleaned' is already in your Safe Whitelist."
         updated.add(cleaned)
         p.edit().putStringSet("custom_safe_whitelist", updated).commit()
         return "Added '$cleaned' to your Safe Whitelist."
@@ -346,68 +588,49 @@ object PolicyController {
     fun getTotalManagedBlockRuleCount(ctx: Context): Int =
         DEFAULT_MANAGED_BROWSER_BLOCKLIST.size + getCustomBlockedDomains(ctx).size + getCustomBlockedKeywords(ctx).size
 
-    /** Smart duplicate check across built-in domains, built-in keywords, and user custom lists! */
     fun addCustomDomainOrKeyword(ctx: Context, rawInput: String): String {
         val cleaned = rawInput.trim().lowercase()
             .removePrefix("https://")
             .removePrefix("http://")
             .removePrefix("www.")
             .trimEnd('/')
-        if (cleaned.length < 3) {
-            return "Enter at least 3 characters (a domain like site.com or a search keyword)."
-        }
+        if (cleaned.length < 3) return "Enter at least 3 characters (a domain like site.com or a search keyword)."
 
         val p = prefs(ctx)
         val isDomain = cleaned.contains(".") && !cleaned.contains(" ")
 
-        // 1. Check built-in lists first so we never stack duplicates
         if (isDomain) {
             val inBuiltInBrowser = DEFAULT_MANAGED_BROWSER_BLOCKLIST.any { it.equals(cleaned, ignoreCase = true) }
             val inBuiltInAcc = LockSightAccessibilityService.BLOCKED_URL_DOMAINS.any {
                 val base = it.trimEnd('.')
                 cleaned == base || cleaned.startsWith("$base.") || cleaned.endsWith(".$base")
             }
-            if (inBuiltInBrowser || inBuiltInAcc) {
-                return "'$cleaned' is already protected by LockSight's built-in blocklist."
-            }
+            if (inBuiltInBrowser || inBuiltInAcc) return "'$cleaned' is already protected by LockSight's built-in blocklist."
             val updated = (p.getStringSet("custom_blocked_domains", emptySet()) ?: emptySet()).toMutableSet()
-            if (updated.contains(cleaned)) {
-                return "'$cleaned' is already in your custom blocked domains."
-            }
+            if (updated.contains(cleaned)) return "'$cleaned' is already in your custom blocked domains."
             updated.add(cleaned)
             p.edit().putStringSet("custom_blocked_domains", updated).commit()
             val appliedCount = applyManagedBrowserBlocklist(ctx)
-            return if (appliedCount > 0) {
-                "Blocked domain '$cleaned' across Accessibility + $appliedCount browser(s)."
-            } else {
-                "Blocked domain '$cleaned' in Accessibility Guard."
-            }
+            return if (appliedCount > 0) "Blocked domain '$cleaned' across Accessibility + $appliedCount browser(s)."
+            else "Blocked domain '$cleaned' in Accessibility Guard."
         } else {
             val inBuiltInKw = LockSightAccessibilityService.BLOCKED_SEARCH_KEYWORDS.any { it.equals(cleaned, ignoreCase = true) } ||
                     LockSightAccessibilityService.BLOCKED_URL_DOMAINS.any { it.trimEnd('.').equals(cleaned, ignoreCase = true) } ||
                     DEFAULT_MANAGED_BROWSER_BLOCKLIST.any { it.substringBefore('.').equals(cleaned, ignoreCase = true) || it == "*?q=$cleaned*" }
-            if (inBuiltInKw) {
-                return "'$cleaned' is already blocked by LockSight's built-in shield."
-            }
+            if (inBuiltInKw) return "'$cleaned' is already blocked by LockSight's built-in shield."
             val updated = (p.getStringSet("custom_blocked_keywords", emptySet()) ?: emptySet()).toMutableSet()
-            if (updated.contains(cleaned)) {
-                return "'$cleaned' is already in your custom blocked keywords."
-            }
+            if (updated.contains(cleaned)) return "'$cleaned' is already in your custom blocked keywords."
             updated.add(cleaned)
             p.edit().putStringSet("custom_blocked_keywords", updated).commit()
             val appliedCount = applyManagedBrowserBlocklist(ctx)
-            return if (appliedCount > 0) {
-                "Blocked keyword '$cleaned' across Accessibility + $appliedCount browser(s)."
-            } else {
-                "Blocked keyword '$cleaned' in Accessibility Guard."
-            }
+            return if (appliedCount > 0) "Blocked keyword '$cleaned' across Accessibility + $appliedCount browser(s)."
+            else "Blocked keyword '$cleaned' in Accessibility Guard."
         }
     }
 
     fun applyManagedBrowserBlocklist(ctx: Context): Int {
         if (!isDeviceOwner(ctx)) return 0
         val appCtx = ctx.applicationContext
-
         val customKeywordPatterns = getCustomBlockedKeywords(appCtx).flatMap { kw ->
             val wildcardKw = kw.trim().lowercase().replace(Regex("\\s+"), "*")
             if (wildcardKw.length >= 3) listOf("*?q=*$wildcardKw*", "*&q=*$wildcardKw*") else emptyList()
@@ -416,7 +639,6 @@ object PolicyController {
         val allRules = (DEFAULT_MANAGED_BROWSER_BLOCKLIST + getCustomBlockedDomains(appCtx) + customKeywordPatterns).distinct()
         val jsonList = JSONArray(allRules).toString()
         val disableIncognito = isPrivateWindowShieldEnabled(appCtx)
-
         val targetBrowsers = (KNOWN_MANAGED_BROWSER_PKGS + getCachedBrowserPackages(appCtx)).toSet()
         val pm = appCtx.packageManager
         val dpm = dpm(appCtx)
@@ -482,11 +704,7 @@ object PolicyController {
         val lastTierAt = p.getLong(lastTierAtKey, 0L)
         val prevTier = if ((now - lastTierAt) > 6 * 3600 * 1000L) 0 else p.getInt(tierKey, 0)
         val newTier = (prevTier + 1).coerceAtMost(3)
-        val pauseMin = when (newTier) {
-            1 -> 5
-            2 -> 15
-            else -> 30
-        }
+        val pauseMin = when (newTier) { 1 -> 5; 2 -> 15; else -> 30 }
 
         val until = now + (pauseMin * 60 * 1000L)
         val activeSuspended = (p.getStringSet("strike_suspended_pkgs", emptySet()) ?: emptySet()).toMutableSet()
@@ -502,21 +720,19 @@ object PolicyController {
         try {
             dpm(ctx).setPackagesSuspended(admin(ctx), arrayOf(targetPkg), true)
             scheduleStrikeUnsuspendAlarm(ctx.applicationContext, targetPkg, until)
-        } catch (_: Exception) {
-            return null
-        }
+        } catch (_: Exception) { return null }
 
         val appLabel = try {
             ctx.packageManager.getApplicationLabel(ctx.packageManager.getApplicationInfo(targetPkg, 0)).toString()
-        } catch (_: Exception) {
-            targetPkg.substringAfterLast('.')
-        }
+        } catch (_: Exception) { targetPkg.substringAfterLast('.') }
 
         sendTimerNotification(
             ctx,
             "$appLabel Paused for $pauseMin Minutes",
             "Explicit content was detected 3 times in $appLabel. It will restore automatically in $pauseMin minutes.",
-            1020 + (targetPkg.hashCode() and 0xFF)
+            1020 + (targetPkg.hashCode() and 0xFF),
+            navTab = "SHIELD",
+            navCard = "AEGIS"
         )
         return "LockSight: $appLabel paused for $pauseMin mins after 3 explicit detections."
     }
@@ -534,11 +750,8 @@ object PolicyController {
             val pending = PendingIntent.getBroadcast(
                 ctx, reqCode, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
-            } else {
-                am.set(AlarmManager.RTC_WAKEUP, triggerAt, pending)
-            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
+            else am.set(AlarmManager.RTC_WAKEUP, triggerAt, pending)
         } catch (_: Exception) {}
     }
 
@@ -557,10 +770,7 @@ object PolicyController {
         if (toRestore.isNotEmpty()) {
             try { dpm(ctx).setPackagesSuspended(admin(ctx), toRestore.toTypedArray(), false) } catch (_: Exception) {}
             val ed = p.edit()
-            toRestore.forEach {
-                active.remove(it)
-                ed.remove("strike_until_$it")
-            }
+            toRestore.forEach { active.remove(it); ed.remove("strike_until_$it") }
             ed.putStringSet("strike_suspended_pkgs", active).apply()
         }
     }
@@ -570,8 +780,7 @@ object PolicyController {
         val appCtx = ctx.applicationContext
         val p = prefs(appCtx)
         if (!isSystemSealed(appCtx)) return
-        if (p.getBoolean("safe_payment_mode_active", false)) return
-        if (p.getBoolean("auto_safe_pay_active", false)) return
+        if (p.getBoolean("safe_payment_mode_active", false) || p.getBoolean("auto_safe_pay_active", false)) return
 
         sendTimerNotification(
             appCtx,
@@ -585,7 +794,7 @@ object PolicyController {
         try { (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(1018) } catch (_: Exception) {}
     }
 
-    // --- FOCUS MODE, YOUTUBE (ALL VARIANTS: STOCK/MORPHE/REVANCED) & INSTAGRAM REELS ---
+    // --- FOCUS MODE (INDEPENDENT SETTERS) ---
     fun isYouTubePackage(pkg: String): Boolean {
         val lower = pkg.lowercase()
         return lower == "com.google.android.youtube" ||
@@ -602,13 +811,26 @@ object PolicyController {
         return false
     }
 
+    fun setYtShortsBlocked(ctx: Context, enable: Boolean) {
+        prefs(ctx).edit().putBoolean("focus_block_yt_shorts", enable).commit()
+        if (enable) clearToggleCooldown(ctx, "focus_yt_shorts")
+    }
+
+    fun setIgReelsBlocked(ctx: Context, enable: Boolean) {
+        prefs(ctx).edit().putBoolean("focus_block_ig_reels", enable).commit()
+        if (enable) clearToggleCooldown(ctx, "focus_ig_reels")
+    }
+
     fun setShortFormBlocker(ctx: Context, blockYtShorts: Boolean, blockIgReels: Boolean) {
-        prefs(ctx).edit()
+        val p = prefs(ctx)
+        val prevYt = p.getBoolean("focus_block_yt_shorts", false)
+        val prevIg = p.getBoolean("focus_block_ig_reels", false)
+        p.edit()
             .putBoolean("focus_block_yt_shorts", blockYtShorts)
             .putBoolean("focus_block_ig_reels", blockIgReels)
             .commit()
-        if (blockYtShorts) clearToggleCooldown(ctx, "focus_yt_shorts")
-        if (blockIgReels) clearToggleCooldown(ctx, "focus_ig_reels")
+        if (blockYtShorts && !prevYt) clearToggleCooldown(ctx, "focus_yt_shorts")
+        if (blockIgReels && !prevIg) clearToggleCooldown(ctx, "focus_ig_reels")
     }
 
     fun getFocusBlockedApps(ctx: Context): Set<String> =
@@ -631,10 +853,8 @@ object PolicyController {
         return "Ironclad Focus Lock active for $minutes minutes."
     }
 
-    fun getIroncladRemainingMs(ctx: Context): Long {
-        val until = prefs(ctx).getLong("ironclad_lockdown_until", 0L)
-        return (until - System.currentTimeMillis()).coerceAtLeast(0L)
-    }
+    fun getIroncladRemainingMs(ctx: Context): Long =
+        (prefs(ctx).getLong("ironclad_lockdown_until", 0L) - System.currentTimeMillis()).coerceAtLeast(0L)
 
     fun isIroncladActive(ctx: Context): Boolean = getIroncladRemainingMs(ctx) > 0L
 
@@ -653,7 +873,9 @@ object PolicyController {
                 ctx,
                 "Ironclad Focus Complete",
                 "Your focus session finished and paused distraction apps have been restored.",
-                1019
+                1019,
+                navTab = "VAULTS",
+                navCard = "FOCUS"
             )
         }
     }
@@ -672,9 +894,7 @@ object PolicyController {
         if (!isDeviceOwner(ctx)) return false
         return try {
             dpm(ctx).getUserRestrictions(admin(ctx)).getBoolean(restriction, false)
-        } catch (_: Exception) {
-            false
-        }
+        } catch (_: Exception) { false }
     }
 
     fun setDpcRestriction(ctx: Context, restriction: String, enable: Boolean): String {
@@ -682,16 +902,12 @@ object PolicyController {
         return try {
             if (enable) {
                 dpm(ctx).addUserRestriction(admin(ctx), restriction)
-                if (restriction == UserManager.DISALLOW_INSTALL_APPS) {
-                    prefs(ctx).edit().putBoolean("dpc_lock_installs", true).apply()
-                }
+                if (restriction == UserManager.DISALLOW_INSTALL_APPS) prefs(ctx).edit().putBoolean("dpc_lock_installs", true).apply()
                 clearToggleCooldown(ctx, "dpc_$restriction")
                 "System restriction enabled."
             } else {
                 dpm(ctx).clearUserRestriction(admin(ctx), restriction)
-                if (restriction == UserManager.DISALLOW_INSTALL_APPS) {
-                    prefs(ctx).edit().putBoolean("dpc_lock_installs", false).apply()
-                }
+                if (restriction == UserManager.DISALLOW_INSTALL_APPS) prefs(ctx).edit().putBoolean("dpc_lock_installs", false).apply()
                 clearToggleCooldown(ctx, "dpc_$restriction")
                 "System restriction turned off."
             }
@@ -700,15 +916,26 @@ object PolicyController {
         }
     }
 
-    // --- 1. NOTIFICATION ENGINE ---
-    fun sendTimerNotification(ctx: Context, title: String, message: String, notifId: Int) {
+    // --- 1. NOTIFICATION ENGINE (WITH DIRECT CARD DEEP-LINKING) ---
+    fun sendTimerNotification(
+        ctx: Context,
+        title: String,
+        message: String,
+        notifId: Int,
+        navTab: String? = null,
+        navCard: String? = null
+    ) {
         try {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val channel = NotificationChannel(CHANNEL_ID, "LockSight Security Alerts", NotificationManager.IMPORTANCE_HIGH)
                 nm.createNotificationChannel(channel)
             }
-            val tapIntent = Intent(ctx, MainActivity::class.java)
+            val tapIntent = Intent(ctx, MainActivity::class.java).apply {
+                if (navTab != null) putExtra(MainActivity.EXTRA_NAV_TAB, navTab)
+                if (navCard != null) putExtra(MainActivity.EXTRA_NAV_CARD, navCard)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
             val pending = PendingIntent.getActivity(
                 ctx, notifId, tapIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
@@ -725,19 +952,15 @@ object PolicyController {
         } catch (_: Exception) {}
     }
 
-    // --- 2. SAFE-DNS VALIDATOR, 15-DAY ROTATOR & REAL LIVE DNS CHECK ---
+    // --- 2. SAFE-DNS VALIDATOR, 15-DAY ROTATOR & LIVE DNS CHECK ---
     fun isValidProtectedDnsInput(rawInput: String): Boolean {
         val cleaned = cleanHost(rawInput)
         val verifiedFamilyProviders = setOf(
-            "family.freedns.controld.com",
-            "family.cloudflare-dns.com",
-            "family.adguard-dns.com",
-            "dns-family.adguard.com",
-            "adult-filter-dns.cleanbrowsing.org",
-            "family-filter-dns.cleanbrowsing.org"
+            "family.freedns.controld.com", "family.cloudflare-dns.com",
+            "family.adguard-dns.com", "dns-family.adguard.com",
+            "adult-filter-dns.cleanbrowsing.org", "family-filter-dns.cleanbrowsing.org"
         )
         if (verifiedFamilyProviders.contains(cleaned)) return true
-
         if (cleaned.endsWith(".dns.nextdns.io")) {
             val idPart = cleaned.removeSuffix(".dns.nextdns.io")
             return idPart.length in 5..12 && idPart.all { it.isLetterOrDigit() }
@@ -758,11 +981,8 @@ object PolicyController {
         val hasValidAcc2 = useDualAccounts && acc2Main.trim().isNotEmpty()
         val c2Main = if (hasValidAcc2) cleanHost(acc2Main) else ""
         val c2Bypass = if (hasValidAcc2) cleanHost(acc2Bypass.ifBlank { c2Main }) else ""
-
         val p = prefs(ctx)
-        val cycleStart = p.getLong("dns_cycle_start_epoch", 0L).let {
-            if (it == 0L) System.currentTimeMillis() else it
-        }
+        val cycleStart = p.getLong("dns_cycle_start_epoch", 0L).let { if (it == 0L) System.currentTimeMillis() else it }
 
         p.edit()
             .putBoolean("use_dual_accounts", hasValidAcc2)
@@ -783,13 +1003,10 @@ object PolicyController {
         if (!isValidProtectedDnsInput(rawMain) || !isValidProtectedDnsInput(rawBypass)) {
             return false to "Rejected: Enter a valid 6-char NextDNS ID or verified Family DNS."
         }
-
         val c2Main = cleanHost(rawMain)
         val c2Bypass = cleanHost(rawBypass)
         val p = prefs(ctx)
-        val cycleStart = p.getLong("dns_cycle_start_epoch", 0L).let {
-            if (it == 0L) System.currentTimeMillis() else it
-        }
+        val cycleStart = p.getLong("dns_cycle_start_epoch", 0L).let { if (it == 0L) System.currentTimeMillis() else it }
 
         p.edit()
             .putBoolean("use_dual_accounts", true)
@@ -799,9 +1016,7 @@ object PolicyController {
             .putString("acc2_bypass", c2Bypass)
             .commit()
 
-        if (p.getLong("gplinks_bypass_until", 0L) <= System.currentTimeMillis()) {
-            applyPrivateDns(ctx, getActiveMainDns(ctx))
-        }
+        if (p.getLong("gplinks_bypass_until", 0L) <= System.currentTimeMillis()) applyPrivateDns(ctx, getActiveMainDns(ctx))
         return true to "Account 2 permanently sealed! Rotates to Account 2 on Day 16."
     }
 
@@ -820,7 +1035,7 @@ object PolicyController {
     fun getCurrentCycleDay(ctx: Context): Int {
         val start = prefs(ctx).getLong("dns_cycle_start_epoch", 0L)
         if (start == 0L) return 1
-        val elapsedDays = ((System.currentTimeMillis() - start).coerceAtLeast(0L) / (24 * 3600 * 1000L)).toInt()
+        val elapsedDays = ((getTrustedCurrentTimeMs(ctx) - start).coerceAtLeast(0L) / (24 * 3600 * 1000L)).toInt()
         return (elapsedDays % 30) + 1
     }
 
@@ -909,7 +1124,6 @@ object PolicyController {
         val until = System.currentTimeMillis() + durationMs
 
         adBypassRunnable?.let { timerHandler.removeCallbacks(it) }
-
         prefs(appCtx).edit()
             .putLong("gplinks_bypass_until", until)
             .putInt("last_bypass_duration_min", durationMinutes)
@@ -917,6 +1131,7 @@ object PolicyController {
             .commit()
 
         applyPrivateDns(appCtx, bypassHost)
+        try { QuickControlsWidgetProvider.refreshAll(appCtx) } catch (_: Exception) {}
         onUpdate()
 
         val runnable = Runnable {
@@ -924,11 +1139,14 @@ object PolicyController {
             if (savedUntil == until && System.currentTimeMillis() >= savedUntil) {
                 prefs(appCtx).edit().putLong("gplinks_bypass_until", 0L).commit()
                 applyPrivateDns(appCtx, getActiveMainDns(appCtx))
+                try { QuickControlsWidgetProvider.refreshAll(appCtx) } catch (_: Exception) {}
                 sendTimerNotification(
                     appCtx,
                     "Ad-Blocker Restored",
                     "$durationMinutes-minute ad-wall bypass ended. Primary NextDNS profile (${getActiveMainDns(appCtx)}) is active again.",
-                    1001
+                    1001,
+                    navTab = "SHIELD",
+                    navCard = "DNS"
                 )
                 onUpdate()
             }
@@ -945,6 +1163,7 @@ object PolicyController {
         adBypassRunnable = null
         prefs(appCtx).edit().putLong("gplinks_bypass_until", 0L).commit()
         if (isDeviceOwner(appCtx)) applyPrivateDns(appCtx, getActiveMainDns(appCtx))
+        try { QuickControlsWidgetProvider.refreshAll(appCtx) } catch (_: Exception) {}
         return "Ad-Wall Bypass cancelled. Primary Ad-Blocking DNS restored."
     }
 
@@ -956,10 +1175,11 @@ object PolicyController {
             adBypassRunnable = null
             prefs(ctx).edit().putLong("gplinks_bypass_until", 0L).apply()
             applyPrivateDns(ctx, getActiveMainDns(ctx))
+            try { QuickControlsWidgetProvider.refreshAll(ctx) } catch (_: Exception) {}
         }
     }
 
-    // --- 5. AI VISION SHIELD: 6-HOUR DOWNGRADE COOLDOWN ---
+    // --- 5. AI VISION SHIELD: 6-HOUR DOWNGRADE COOLDOWN (DOZE-SAFE) ---
     fun requestAiLevelChange(ctx: Context, targetLevel: Int, onUpdate: () -> Unit): String {
         val appCtx = ctx.applicationContext
         val p = prefs(appCtx)
@@ -967,55 +1187,33 @@ object PolicyController {
         if (targetLevel == currentLevel) return "AI Shield is already at Level $targetLevel."
 
         if (targetLevel > currentLevel) {
-            aiCooldownRunnable?.let { timerHandler.removeCallbacks(it) }
-            aiCooldownRunnable = null
-            p.edit()
-                .putInt("ai_level", targetLevel)
-                .putLong("ai_cooldown_ready_at", 0L)
-                .putInt("ai_pending_level", 0)
-                .commit()
+            cancelCooldownAlarm(appCtx, REQ_ALARM_AI)
+            p.edit().putInt("ai_level", targetLevel).putLong("ai_cooldown_ready_at", 0L).putInt("ai_pending_level", 0).commit()
             onUpdate()
             return "Upgraded immediately to Level $targetLevel."
         }
 
-        val now = System.currentTimeMillis()
+        val now = getTrustedCurrentTimeMs(appCtx)
         val readyAt = p.getLong("ai_cooldown_ready_at", 0L)
         val pendingLevel = p.getInt("ai_pending_level", 0)
 
         if (readyAt in 1..now && pendingLevel == targetLevel) {
-            aiCooldownRunnable?.let { timerHandler.removeCallbacks(it) }
-            aiCooldownRunnable = null
-            p.edit()
-                .putInt("ai_level", targetLevel)
-                .putLong("ai_cooldown_ready_at", 0L)
-                .putInt("ai_pending_level", 0)
-                .commit()
+            cancelCooldownAlarm(appCtx, REQ_ALARM_AI)
+            p.edit().putInt("ai_level", targetLevel).putLong("ai_cooldown_ready_at", 0L).putInt("ai_pending_level", 0).commit()
             onUpdate()
             return "AI Shield lowered to Level $targetLevel."
         }
 
-        val unlockTime = now + (6 * 3600 * 1000L)
-        p.edit()
-            .putLong("ai_cooldown_ready_at", unlockTime)
-            .putInt("ai_pending_level", targetLevel)
-            .commit()
+        val durationMs = 6 * 3600 * 1000L
+        val unlockTime = now + durationMs
+        p.edit().putLong("ai_cooldown_ready_at", unlockTime).putInt("ai_pending_level", targetLevel).commit()
 
-        aiCooldownRunnable?.let { timerHandler.removeCallbacks(it) }
-        val runnable = Runnable {
-            val savedReady = prefs(appCtx).getLong("ai_cooldown_ready_at", 0L)
-            if (savedReady == unlockTime && System.currentTimeMillis() >= savedReady) {
-                sendTimerNotification(
-                    appCtx,
-                    "AI Shield Cooldown Complete",
-                    "Your 6-hour cooldown to switch to Level $targetLevel is now ready.",
-                    1002
-                )
-                onUpdate()
-            }
-        }
-        aiCooldownRunnable = runnable
-        timerHandler.postDelayed(runnable, 6 * 3600 * 1000L + 1000L)
-
+        scheduleCooldownAlarm(
+            appCtx, durationMs + 500L, REQ_ALARM_AI, "ai",
+            "AI Shield Cooldown Complete",
+            "Your 6-hour cooldown to switch to Level $targetLevel is now ready.",
+            1002, "SHIELD", "AEGIS"
+        )
         onUpdate()
         return "6-Hour Cooldown started for Level $targetLevel."
     }
@@ -1029,9 +1227,7 @@ object PolicyController {
         val p = prefs(appCtx)
 
         return if (enable) {
-            if (!isVpnLocked(appCtx)) {
-                return "VPN is already unlocked. Lock Full VPN first before using Creative VPN Mode."
-            }
+            if (!isVpnLocked(appCtx)) return "VPN is already unlocked. Lock Full VPN first before using Creative VPN Mode."
             if (p.getBoolean("dpi_splitter_active", false) || p.getBoolean("dpi_active", false)) {
                 setAlwaysOnDpiVpn(appCtx, false)
                 try { appCtx.startService(Intent(appCtx, LocalPacketVpnService::class.java).putExtra("mode", "STOP")) } catch (_: Exception) {}
@@ -1041,10 +1237,7 @@ object PolicyController {
                 dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN)
             } catch (_: Exception) {}
 
-            p.edit()
-                .putBoolean("creative_vpn_was_locked", true)
-                .putBoolean("creative_vpn_active", true)
-                .commit()
+            p.edit().putBoolean("creative_vpn_was_locked", true).putBoolean("creative_vpn_active", true).commit()
 
             Thread {
                 try {
@@ -1060,17 +1253,11 @@ object PolicyController {
             val shouldRelock = p.getBoolean("creative_vpn_was_locked", true)
             try {
                 if (shouldRelock) dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_VPN)
-                if (!p.getBoolean("dpc_lock_installs", false)) {
-                    dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
-                }
+                if (!p.getBoolean("dpc_lock_installs", false)) dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_APPS)
             } catch (_: Exception) {}
 
             val savedSuspended = p.getStringSet("suspended_creative_vpn_pkgs", emptySet()) ?: emptySet()
-            p.edit()
-                .putBoolean("creative_vpn_active", false)
-                .putBoolean("creative_vpn_was_locked", false)
-                .remove("suspended_creative_vpn_pkgs")
-                .commit()
+            p.edit().putBoolean("creative_vpn_active", false).putBoolean("creative_vpn_was_locked", false).remove("suspended_creative_vpn_pkgs").commit()
 
             Thread {
                 try {
@@ -1139,11 +1326,7 @@ object PolicyController {
             .toTypedArray()
     }
 
-    // --- 6B. INSTANT AUTO SAFE PAY + RELIABLE GPAY CLEAN LAUNCH ---
-    /**
-     * Disables ONLY LockSight's Accessibility service in <20ms using WRITE_SECURE_SETTINGS
-     * plus disableSelf() so strict banking apps like GPay never beat the shutdown race!
-     */
+    // --- 6B. AUTO SAFE PAY, 6-APP WIDGET STORAGE & COLD-KILL GPAY CLEAN LAUNCH ---
     fun forceDisableAccessibilityFast(ctx: Context) {
         val appCtx = ctx.applicationContext
         if (hasWriteSecureSettings(appCtx)) {
@@ -1156,11 +1339,7 @@ object PolicyController {
                     val remaining = current.split(":")
                         .filter { it.isNotBlank() && !it.contains(appCtx.packageName, ignoreCase = true) }
                         .joinToString(":")
-                    Settings.Secure.putString(
-                        appCtx.contentResolver,
-                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-                        remaining
-                    )
+                    Settings.Secure.putString(appCtx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, remaining)
                 }
             } catch (_: Exception) {}
         }
@@ -1191,6 +1370,21 @@ object PolicyController {
 
     fun setAutoSafePayPackages(ctx: Context, pkgs: Set<String>) {
         prefs(ctx).edit().putStringSet("auto_safe_pay_pkgs", pkgs).commit()
+        try { SafePayWidgetProvider.refreshAll(ctx) } catch (_: Exception) {}
+    }
+
+    fun getSafePayWidgetPackages(ctx: Context): Set<String> {
+        val saved = prefs(ctx).getStringSet("safe_pay_widget_pkgs", null)
+        if (saved == null) return getAutoSafePayPackages(ctx)
+        val pm = ctx.packageManager
+        return saved.filter { pkg ->
+            try { pm.getPackageInfo(pkg, 0); true } catch (_: Exception) { false }
+        }.toSet()
+    }
+
+    fun setSafePayWidgetPackages(ctx: Context, pkgs: Set<String>) {
+        prefs(ctx).edit().putStringSet("safe_pay_widget_pkgs", pkgs).commit()
+        try { SafePayWidgetProvider.refreshAll(ctx) } catch (_: Exception) {}
     }
 
     fun isAutoSafePayPackage(ctx: Context, pkg: String): Boolean {
@@ -1218,11 +1412,8 @@ object PolicyController {
             val svcIntent = Intent(appCtx, SafePayWatcherService::class.java).apply {
                 putExtra(SafePayWatcherService.EXTRA_TARGET_PKG, targetPkg)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                appCtx.startForegroundService(svcIntent)
-            } else {
-                appCtx.startService(svcIntent)
-            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) appCtx.startForegroundService(svcIntent)
+            else appCtx.startService(svcIntent)
             return true
         } catch (_: Exception) {
             restoreFromAutoSafePay(appCtx)
@@ -1230,17 +1421,14 @@ object PolicyController {
         }
     }
 
-    /**
-     * Masterstroke GPay Clean Launch (Rock-Solid Synchronization):
-     * 1. Strips LockSight from Accessibility immediately via WRITE_SECURE_SETTINGS + disableSelf().
-     * 2. Actively verifies Accessibility is 100% OFF (polls up to 1.2s) before starting GPay.
-     * 3. Briefly resets GPay's stale background process (180ms suspend/unsuspend) with zero data loss.
-     * 4. Starts SafePayWatcherService so Accessibility snaps back ON the moment you exit!
-     */
     fun cleanLaunchPaymentApp(ctx: Context, targetPkg: String): String {
         val appCtx = ctx.applicationContext
         val launchIntent = appCtx.packageManager.getLaunchIntentForPackage(targetPkg)
             ?: return "App is not installed on this device."
+
+        if (LockSightAccessibilityService.hasOtherVisibleAppWindow(targetPkg)) {
+            return "Close floating, PiP, or split-screen windows before using Safe Pay."
+        }
 
         prefs(appCtx).edit()
             .putBoolean("auto_safe_pay_active", true)
@@ -1252,43 +1440,48 @@ object PolicyController {
 
         Thread {
             try {
-                // Guarantee Accessibility is fully OFF before touching GPay
-                val deadline = System.currentTimeMillis() + 1200L
+                val deadline = System.currentTimeMillis() + 1400L
                 while (isAccessibilityServiceEnabled(appCtx) && System.currentTimeMillis() < deadline) {
                     forceDisableAccessibilityFast(appCtx)
                     Thread.sleep(60L)
                 }
+                Thread.sleep(100L)
+
+                val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                try { am?.killBackgroundProcesses(targetPkg) } catch (_: Exception) {}
 
                 if (isDeviceOwner(appCtx)) {
                     dpm(appCtx).setPackagesSuspended(admin(appCtx), arrayOf(targetPkg), true)
-                    Thread.sleep(180L)
+                    Thread.sleep(250L)
+                    try { am?.killBackgroundProcesses(targetPkg) } catch (_: Exception) {}
                     dpm(appCtx).setPackagesSuspended(admin(appCtx), arrayOf(targetPkg), false)
-                    Thread.sleep(150L)
+                    Thread.sleep(220L)
                 } else {
-                    Thread.sleep(150L)
+                    Thread.sleep(180L)
                 }
 
                 if (hasUsageStatsPermission(appCtx) && hasWriteSecureSettings(appCtx)) {
                     val svcIntent = Intent(appCtx, SafePayWatcherService::class.java).apply {
                         putExtra(SafePayWatcherService.EXTRA_TARGET_PKG, targetPkg)
                     }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        appCtx.startForegroundService(svcIntent)
-                    } else {
-                        appCtx.startService(svcIntent)
-                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) appCtx.startForegroundService(svcIntent)
+                    else appCtx.startService(svcIntent)
                 } else {
                     scheduleSafePayAlarm(appCtx, System.currentTimeMillis() + SAFE_PAY_DURATION_MS)
                 }
 
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                launchIntent.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
                 appCtx.startActivity(launchIntent)
             } catch (_: Exception) {
                 restoreFromAutoSafePay(appCtx)
             }
         }.start()
 
-        return "Safe Pay active! Resetting stale process and launching app..."
+        return "Safe Pay active! Resetting app process and launching..."
     }
 
     fun restoreFromAutoSafePay(ctx: Context) {
@@ -1302,10 +1495,8 @@ object PolicyController {
         tryAutoEnableAccessibility(appCtx)
     }
 
-    fun getSafePayCooldownRemainingSec(ctx: Context): Long {
-        val until = prefs(ctx).getLong("safe_pay_cooldown_until", 0L)
-        return ((until - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
-    }
+    fun getSafePayCooldownRemainingSec(ctx: Context): Long =
+        ((prefs(ctx).getLong("safe_pay_cooldown_until", 0L) - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
 
     fun setSafePaymentMode(ctx: Context, enable: Boolean): String {
         val appCtx = ctx.applicationContext
@@ -1314,17 +1505,13 @@ object PolicyController {
         return if (enable) {
             val now = System.currentTimeMillis()
             val cooldownRem = getSafePayCooldownRemainingSec(appCtx)
-            if (cooldownRem > 0L) {
-                return String.format("Safe Pay Cooldown: Wait %02d:%02d before next session.", cooldownRem / 60, cooldownRem % 60)
-            }
+            if (cooldownRem > 0L) return String.format("Safe Pay Cooldown: Wait %02d:%02d.", cooldownRem / 60, cooldownRem % 60)
 
             val use1 = p.getLong("safe_pay_use_1_at", 0L)
-            val triggerCooldownOnExit = if (use1 == 0L || (now - use1) > SAFE_PAY_WINDOW_MS) {
+            if (use1 == 0L || (now - use1) > SAFE_PAY_WINDOW_MS) {
                 p.edit().putLong("safe_pay_use_1_at", now).putBoolean("safe_pay_cooldown_pending", false).commit()
-                false
             } else {
                 p.edit().putBoolean("safe_pay_cooldown_pending", true).commit()
-                true
             }
 
             cancelSafePayAlarms(appCtx)
@@ -1342,19 +1529,14 @@ object PolicyController {
             }
 
             val until = now + SAFE_PAY_DURATION_MS
-            p.edit()
-                .putBoolean("safe_payment_mode_active", true)
-                .putLong("safe_pay_until", until)
-                .commit()
-
+            p.edit().putBoolean("safe_payment_mode_active", true).putLong("safe_pay_until", until).commit()
             forceDisableAccessibilityFast(appCtx)
             scheduleSafePayAlarm(appCtx, until)
 
             val autoRestore = Runnable { handleSafePayTimerExpired(appCtx) }
             safePayAutoRestoreRunnable = autoRestore
             timerHandler.postDelayed(autoRestore, SAFE_PAY_DURATION_MS + 500L)
-
-            if (triggerCooldownOnExit) "Safe Pay ON (5m - 2nd use)." else "Safe Pay ON (5m)."
+            "Safe Pay ON (5m)."
         } else {
             cancelSafePayAlarms(appCtx)
             if (!isAccessibilityServiceEnabled(appCtx)) tryAutoEnableAccessibility(appCtx)
@@ -1372,7 +1554,6 @@ object PolicyController {
             return
         }
         if (!p.getBoolean("safe_payment_mode_active", false)) return
-
         val until = p.getLong("safe_pay_until", 0L)
         if (until > 0L && System.currentTimeMillis() < until - 2000L) return
 
@@ -1382,18 +1563,9 @@ object PolicyController {
         val autoEnabled = tryAutoEnableAccessibility(appCtx)
         if (autoEnabled) {
             restoreAfterAccessibilityReenabled(appCtx)
-            sendTimerNotification(
-                appCtx,
-                "Safe Payment Mode Ended",
-                "Payment window finished. Aegis Shield has been restored automatically.",
-                1010
-            )
+            sendTimerNotification(appCtx, "Safe Payment Mode Ended", "Payment window finished. Aegis Shield has been restored automatically.", 1010)
         } else {
-            sendAccessibilityRestoreNotification(
-                appCtx,
-                "Payment Done? Tap to Restore LockSight",
-                "Safe Pay ended. Tap here to open Accessibility Settings and turn LockSight ON."
-            )
+            sendAccessibilityRestoreNotification(appCtx, "Payment Done? Tap to Restore LockSight", "Safe Pay ended. Tap here to open Accessibility Settings and turn LockSight ON.")
         }
     }
 
@@ -1401,9 +1573,7 @@ object PolicyController {
         val p = prefs(ctx)
         if (p.getBoolean("safe_payment_mode_active", false) || p.getBoolean("auto_safe_pay_active", false)) {
             val until = p.getLong("safe_pay_until", 0L)
-            if (until > 0L && System.currentTimeMillis() >= until) {
-                handleSafePayTimerExpired(ctx)
-            }
+            if (until > 0L && System.currentTimeMillis() >= until) handleSafePayTimerExpired(ctx)
         }
     }
 
@@ -1411,14 +1581,9 @@ object PolicyController {
         try {
             val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val intent = Intent(ctx, AdminReceiver::class.java).apply { action = ACTION_SAFE_PAY_EXPIRED }
-            val pending = PendingIntent.getBroadcast(
-                ctx, 1010, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pending)
-            } else {
-                am.set(AlarmManager.RTC_WAKEUP, triggerAtMillis, pending)
-            }
+            val pending = PendingIntent.getBroadcast(ctx, 1010, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pending)
+            else am.set(AlarmManager.RTC_WAKEUP, triggerAtMillis, pending)
         } catch (_: Exception) {}
     }
 
@@ -1428,9 +1593,7 @@ object PolicyController {
         try {
             val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val intent = Intent(ctx, AdminReceiver::class.java).apply { action = ACTION_SAFE_PAY_EXPIRED }
-            val pending = PendingIntent.getBroadcast(
-                ctx, 1010, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            val pending = PendingIntent.getBroadcast(ctx, 1010, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             am.cancel(pending)
         } catch (_: Exception) {}
     }
@@ -1439,22 +1602,15 @@ object PolicyController {
         try {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val channel = NotificationChannel(CHANNEL_ID, "LockSight Security Alerts", NotificationManager.IMPORTANCE_HIGH)
-                nm.createNotificationChannel(channel)
+                nm.createNotificationChannel(NotificationChannel(CHANNEL_ID, "LockSight Security Alerts", NotificationManager.IMPORTANCE_HIGH))
             }
             val accIntent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-            val pending = PendingIntent.getActivity(
-                ctx, 1011, accIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            val pending = PendingIntent.getActivity(ctx, 1011, accIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             val notif = NotificationCompat.Builder(ctx, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
-                .setContentTitle(title)
-                .setContentText(message)
+                .setContentTitle(title).setContentText(message)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(message))
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setContentIntent(pending)
-                .setAutoCancel(true)
-                .build()
+                .setPriority(NotificationCompat.PRIORITY_HIGH).setContentIntent(pending).setAutoCancel(true).build()
             nm.notify(1010, notif)
         } catch (_: Exception) {}
     }
@@ -1462,30 +1618,23 @@ object PolicyController {
     fun scheduleSelfHealAccessibility(ctx: Context) {
         val appCtx = ctx.applicationContext
         if (!isSystemSealed(appCtx) && !hasWriteSecureSettings(appCtx)) return
-        if (prefs(appCtx).getBoolean("safe_payment_mode_active", false)) return
-        if (prefs(appCtx).getBoolean("auto_safe_pay_active", false)) return
+        if (prefs(appCtx).getBoolean("safe_payment_mode_active", false) || prefs(appCtx).getBoolean("auto_safe_pay_active", false)) return
 
         timerHandler.postDelayed({ handleSelfHealAccessibility(appCtx) }, 1500L)
         try {
             val am = appCtx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val intent = Intent(appCtx, AdminReceiver::class.java).apply { action = ACTION_SELF_HEAL_ACCESSIBILITY }
-            val pending = PendingIntent.getBroadcast(
-                appCtx, 1012, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            val pending = PendingIntent.getBroadcast(appCtx, 1012, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             val triggerAt = System.currentTimeMillis() + 3000L
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
-            } else {
-                am.set(AlarmManager.RTC_WAKEUP, triggerAt, pending)
-            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
+            else am.set(AlarmManager.RTC_WAKEUP, triggerAt, pending)
         } catch (_: Exception) {}
     }
 
     fun handleSelfHealAccessibility(ctx: Context) {
         val appCtx = ctx.applicationContext
         if (!isSystemSealed(appCtx) && !hasWriteSecureSettings(appCtx)) return
-        if (prefs(appCtx).getBoolean("safe_payment_mode_active", false)) return
-        if (prefs(appCtx).getBoolean("auto_safe_pay_active", false)) return
+        if (prefs(appCtx).getBoolean("safe_payment_mode_active", false) || prefs(appCtx).getBoolean("auto_safe_pay_active", false)) return
         if (!isAccessibilityServiceEnabled(appCtx)) tryAutoEnableAccessibility(appCtx)
     }
 
@@ -1495,10 +1644,7 @@ object PolicyController {
 
         if (hasWriteSecureSettings(ctx)) {
             try {
-                val current = Settings.Secure.getString(
-                    ctx.contentResolver,
-                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-                ) ?: ""
+                val current = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
                 val updated = when {
                     current.isEmpty() -> myService
                     !current.contains(myService) -> "$current:$myService"
@@ -1538,11 +1684,7 @@ object PolicyController {
             }.start()
         }
 
-        val editor = p.edit()
-            .putBoolean("safe_payment_mode_active", false)
-            .putLong("safe_pay_until", 0L)
-            .remove("suspended_safe_pay_pkgs")
-
+        val editor = p.edit().putBoolean("safe_payment_mode_active", false).putLong("safe_pay_until", 0L).remove("suspended_safe_pay_pkgs")
         if (p.getBoolean("safe_pay_cooldown_pending", false)) {
             editor.putLong("safe_pay_cooldown_until", System.currentTimeMillis() + SAFE_PAY_COOLDOWN_MS)
             editor.putBoolean("safe_pay_cooldown_pending", false)
@@ -1573,54 +1715,37 @@ object PolicyController {
             "com.delphicoder.flud", "com.utorrent.client", "com.bittorrent.client",
             "org.proninyaroslav.libretorrent", "intelligems.torrdroid", "com.biglybt.android.client"
         )
-        val loopholeTokens = listOf(
-            "torproject", "torrent", "torrdroid", "moviebox", "hdobox", "beetv", "teatv", "netmirror", "stremio"
-        )
+        val loopholeTokens = listOf("torproject", "torrent", "torrdroid", "moviebox", "hdobox", "beetv", "teatv", "netmirror", "stremio")
 
         return pm.getInstalledApplications(0)
             .map { it.packageName }
             .filter { pkg ->
                 val lower = pkg.lowercase()
-                pkg != ctx.packageName &&
-                        pkg != "com.android.settings" &&
-                        (exactLoopholePackages.contains(lower) ||
-                                dynamicPlayers.contains(pkg) ||
-                                dynamicTorrents.contains(pkg) ||
+                pkg != ctx.packageName && pkg != "com.android.settings" &&
+                        (exactLoopholePackages.contains(lower) || dynamicPlayers.contains(pkg) || dynamicTorrents.contains(pkg) ||
                                 (!browsers.contains(pkg) && loopholeTokens.any { lower.contains(it) }))
             }
             .toTypedArray()
     }
 
-    // --- 7. FULL SYSTEM VPN ACCESS (6H / 12H DAYLIGHT TIMERS) ---
+    // --- 7. FULL SYSTEM VPN ACCESS (6H / 12H DAYLIGHT DOZE-SAFE ALARMS) ---
     fun startFullVpnCountdown(ctx: Context, hours: Int, onUpdate: () -> Unit) {
         val appCtx = ctx.applicationContext
-        val readyAt = System.currentTimeMillis() + (hours * 3600 * 1000L)
-        prefs(appCtx).edit()
-            .putLong("full_vpn_ready_at", readyAt)
-            .putInt("full_vpn_countdown_hours", hours)
-            .commit()
+        val durationMs = hours * 3600 * 1000L
+        val readyAt = getTrustedCurrentTimeMs(appCtx) + durationMs
+        prefs(appCtx).edit().putLong("full_vpn_ready_at", readyAt).putInt("full_vpn_countdown_hours", hours).commit()
 
-        fullVpnCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        val runnable = Runnable {
-            val savedReady = prefs(appCtx).getLong("full_vpn_ready_at", 0L)
-            if (savedReady == readyAt && System.currentTimeMillis() >= savedReady) {
-                sendTimerNotification(
-                    appCtx,
-                    "Full VPN Access Ready",
-                    "Your $hours-hour VPN countdown is complete. Activate during Daylight (7 AM - 6 PM).",
-                    1003
-                )
-                onUpdate()
-            }
-        }
-        fullVpnCountdownRunnable = runnable
-        timerHandler.postDelayed(runnable, hours * 3600 * 1000L + 1000L)
+        scheduleCooldownAlarm(
+            appCtx, durationMs + 500L, REQ_ALARM_VPN, "vpn",
+            "Full VPN Access Ready",
+            "Your $hours-hour VPN countdown is complete. Activate during Daylight (7 AM - 6 PM).",
+            1003, "VAULTS", "VPN"
+        )
         onUpdate()
     }
 
     fun cancelFullVpnCountdown(ctx: Context): String {
-        fullVpnCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        fullVpnCountdownRunnable = null
+        cancelCooldownAlarm(ctx.applicationContext, REQ_ALARM_VPN)
         prefs(ctx).edit().putLong("full_vpn_ready_at", 0L).putInt("full_vpn_countdown_hours", 0).commit()
         return "Full VPN unlock countdown cancelled."
     }
@@ -1628,13 +1753,12 @@ object PolicyController {
     fun activateFullVpnWindow(ctx: Context, minutes: Int, onUpdate: () -> Unit): String {
         val appCtx = ctx.applicationContext
         if (!isDeviceOwner(appCtx)) return "Requires Device Owner mode."
-        val now = System.currentTimeMillis()
+        val now = getTrustedCurrentTimeMs(appCtx)
         val readyAt = prefs(appCtx).getLong("full_vpn_ready_at", 0L)
         if (readyAt == 0L || now < readyAt) return "Countdown has not finished yet."
-        if (!isDaylightWindow()) return "Blocked: Full VPN can only be activated in Daylight (7:00 AM - 6:00 PM)."
+        if (!isDaylightWindow(appCtx)) return "Blocked: Full VPN can only be activated in Daylight (7:00 AM - 6:00 PM)."
 
-        fullVpnCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        fullVpnCountdownRunnable = null
+        cancelCooldownAlarm(appCtx, REQ_ALARM_VPN)
         fullVpnWindowRunnable?.let { timerHandler.removeCallbacks(it) }
 
         if (prefs(appCtx).getBoolean("dpi_splitter_active", false) || prefs(appCtx).getBoolean("dpi_active", false)) {
@@ -1643,23 +1767,14 @@ object PolicyController {
         }
 
         dpm(appCtx).clearUserRestriction(admin(appCtx), UserManager.DISALLOW_CONFIG_VPN)
-        val lockAt = now + (minutes * 60 * 1000L)
-        prefs(appCtx).edit()
-            .putLong("full_vpn_active_until", lockAt)
-            .putLong("full_vpn_ready_at", 0L)
-            .putInt("full_vpn_countdown_hours", 0)
-            .commit()
+        val lockAt = System.currentTimeMillis() + (minutes * 60 * 1000L)
+        prefs(appCtx).edit().putLong("full_vpn_active_until", lockAt).putLong("full_vpn_ready_at", 0L).putInt("full_vpn_countdown_hours", 0).commit()
 
         val runnable = Runnable {
             val savedUntil = prefs(appCtx).getLong("full_vpn_active_until", 0L)
             if (savedUntil == lockAt && System.currentTimeMillis() >= savedUntil) {
                 checkAndRelockFullVpn(appCtx)
-                sendTimerNotification(
-                    appCtx,
-                    "Full VPN Window Expired",
-                    "Your $minutes-minute VPN window ended. VPN configuration is locked again.",
-                    1004
-                )
+                sendTimerNotification(appCtx, "Full VPN Window Expired", "Your $minutes-minute VPN window ended. VPN configuration is locked again.", 1004, navTab = "VAULTS", navCard = "VPN")
                 onUpdate()
             }
         }
@@ -1673,19 +1788,13 @@ object PolicyController {
         if (!isDeviceOwner(ctx)) return "Requires Device Owner mode."
         val appCtx = ctx.applicationContext
         val p = prefs(appCtx)
-        fullVpnCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        fullVpnCountdownRunnable = null
+        cancelCooldownAlarm(appCtx, REQ_ALARM_VPN)
         fullVpnWindowRunnable?.let { timerHandler.removeCallbacks(it) }
         fullVpnWindowRunnable = null
-
         if (p.getBoolean("creative_vpn_active", false)) setCreativeVpnMode(appCtx, false)
 
         dpm(appCtx).addUserRestriction(admin(appCtx), UserManager.DISALLOW_CONFIG_VPN)
-        p.edit()
-            .putLong("full_vpn_active_until", 0L)
-            .putLong("full_vpn_ready_at", 0L)
-            .putInt("full_vpn_countdown_hours", 0)
-            .commit()
+        p.edit().putLong("full_vpn_active_until", 0L).putLong("full_vpn_ready_at", 0L).putInt("full_vpn_countdown_hours", 0).commit()
         return "VPN configuration is now permanently locked."
     }
 
@@ -1701,41 +1810,30 @@ object PolicyController {
         }
     }
 
-    // --- 8A. OPTIONAL ADB & DEVELOPER OPTIONS LOCK ---
-    fun isDaylightWindow(): Boolean {
-        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-        return hour in 7..17
+    // --- 8A. OPTIONAL ADB & DEVELOPER OPTIONS LOCK (DOZE-SAFE) ---
+    fun isDaylightWindow(ctx: Context? = null): Boolean {
+        val cal = Calendar.getInstance()
+        if (ctx != null) cal.timeInMillis = getTrustedCurrentTimeMs(ctx)
+        return cal.get(Calendar.HOUR_OF_DAY) in 7..17
     }
 
     fun startAdbCountdown(ctx: Context, hours: Int, onUpdate: () -> Unit) {
         val appCtx = ctx.applicationContext
-        val readyAt = System.currentTimeMillis() + (hours * 3600 * 1000L)
-        prefs(appCtx).edit()
-            .putLong("adb_ready_at", readyAt)
-            .putInt("adb_countdown_hours", hours)
-            .commit()
+        val durationMs = hours * 3600 * 1000L
+        val readyAt = getTrustedCurrentTimeMs(appCtx) + durationMs
+        prefs(appCtx).edit().putLong("adb_ready_at", readyAt).putInt("adb_countdown_hours", hours).commit()
 
-        adbCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        val runnable = Runnable {
-            val savedReady = prefs(appCtx).getLong("adb_ready_at", 0L)
-            if (savedReady == readyAt && System.currentTimeMillis() >= savedReady) {
-                sendTimerNotification(
-                    appCtx,
-                    "ADB Unlock Window Ready",
-                    "Your $hours-hour ADB countdown finished. Activate during Daylight (7 AM - 6 PM).",
-                    1005
-                )
-                onUpdate()
-            }
-        }
-        adbCountdownRunnable = runnable
-        timerHandler.postDelayed(runnable, hours * 3600 * 1000L + 1000L)
+        scheduleCooldownAlarm(
+            appCtx, durationMs + 500L, REQ_ALARM_ADB, "adb",
+            "ADB Unlock Window Ready",
+            "Your $hours-hour ADB countdown finished. Activate during Daylight (7 AM - 6 PM).",
+            1005, "VAULTS", "ADB"
+        )
         onUpdate()
     }
 
     fun cancelAdbCountdown(ctx: Context): String {
-        adbCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        adbCountdownRunnable = null
+        cancelCooldownAlarm(ctx.applicationContext, REQ_ALARM_ADB)
         prefs(ctx).edit().putLong("adb_ready_at", 0L).putInt("adb_countdown_hours", 0).commit()
         return "ADB unlock countdown cancelled."
     }
@@ -1744,12 +1842,11 @@ object PolicyController {
         val appCtx = ctx.applicationContext
         if (!isDeviceOwner(appCtx)) return "Device Owner not active."
         val readyAt = prefs(appCtx).getLong("adb_ready_at", 0L)
-        val now = System.currentTimeMillis()
+        val now = getTrustedCurrentTimeMs(appCtx)
         if (readyAt == 0L || now < readyAt) return "Countdown not finished yet."
-        if (!isDaylightWindow()) return "Blocked: ADB can only be unlocked in daylight (7:00 AM - 6:00 PM)."
+        if (!isDaylightWindow(appCtx)) return "Blocked: ADB can only be unlocked in daylight (7:00 AM - 6:00 PM)."
 
-        adbCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        adbCountdownRunnable = null
+        cancelCooldownAlarm(appCtx, REQ_ALARM_ADB)
 
         val dpm = dpm(appCtx)
         val admin = admin(appCtx)
@@ -1758,13 +1855,8 @@ object PolicyController {
             try { dpm.setUserControlDisabledPackages(admin, emptyList()) } catch (_: Exception) {}
         }
 
-        val lockAt = now + (60 * 60 * 1000L)
-        prefs(appCtx).edit()
-            .putLong("adb_active_until", lockAt)
-            .putLong("adb_ready_at", 0L)
-            .putInt("adb_countdown_hours", 0)
-            .commit()
-
+        val lockAt = System.currentTimeMillis() + (60 * 60 * 1000L)
+        prefs(appCtx).edit().putLong("adb_active_until", lockAt).putLong("adb_ready_at", 0L).putInt("adb_countdown_hours", 0).commit()
         scheduleAdbRelockRunnable(appCtx, lockAt, onUpdate)
         onUpdate()
         return "ADB unlocked for 1 hour."
@@ -1777,12 +1869,7 @@ object PolicyController {
             val savedUntil = prefs(appCtx).getLong("adb_active_until", 0L)
             if (savedUntil == lockAt && System.currentTimeMillis() >= savedUntil) {
                 checkAndRelockAdb(appCtx)
-                sendTimerNotification(
-                    appCtx,
-                    "ADB & Developer Options Relocked",
-                    "Your ADB window expired. USB and Wireless Debugging are locked again.",
-                    1006
-                )
+                sendTimerNotification(appCtx, "ADB & Developer Options Relocked", "Your ADB window expired. USB and Wireless Debugging are locked again.", 1006, navTab = "VAULTS", navCard = "ADB")
                 onUpdate()
             }
         }
@@ -1794,7 +1881,7 @@ object PolicyController {
         val appCtx = ctx.applicationContext
         val activeUntil = prefs(appCtx).getLong("adb_active_until", 0L)
         if (System.currentTimeMillis() >= activeUntil) return "ADB is not currently unlocked."
-        if (!isDaylightWindow()) return "Daylight window ended (after 6:00 PM)."
+        if (!isDaylightWindow(appCtx)) return "Daylight window ended (after 6:00 PM)."
         val newLockAt = activeUntil + (60 * 60 * 1000L)
         prefs(appCtx).edit().putLong("adb_active_until", newLockAt).commit()
         scheduleAdbRelockRunnable(appCtx, newLockAt) {}
@@ -1803,8 +1890,7 @@ object PolicyController {
 
     fun lockAdbImmediately(ctx: Context): String {
         if (!isDeviceOwner(ctx)) return "Requires Device Owner mode."
-        adbCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        adbCountdownRunnable = null
+        cancelCooldownAlarm(ctx.applicationContext, REQ_ALARM_ADB)
         adbWindowRunnable?.let { timerHandler.removeCallbacks(it) }
         adbWindowRunnable = null
 
@@ -1814,12 +1900,7 @@ object PolicyController {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try { dpm.setUserControlDisabledPackages(admin, listOf(ctx.packageName)) } catch (_: Exception) {}
         }
-        prefs(ctx).edit()
-            .putBoolean("adb_manually_sealed", true)
-            .putLong("adb_active_until", 0L)
-            .putLong("adb_ready_at", 0L)
-            .putInt("adb_countdown_hours", 0)
-            .commit()
+        prefs(ctx).edit().putBoolean("adb_manually_sealed", true).putLong("adb_active_until", 0L).putLong("adb_ready_at", 0L).putInt("adb_countdown_hours", 0).commit()
         return "ADB, Developer Options & Force-Stop are now locked."
     }
 
@@ -1839,22 +1920,19 @@ object PolicyController {
         }
     }
 
-    // --- 8B. MULTI-USER, SYSTEM CLONER & PRIVATE SPACE LOCK ---
+    // --- 8B. MULTI-USER, SYSTEM CLONER & PRIVATE SPACE LOCK (DOZE-SAFE) ---
     fun isMultiUserLocked(ctx: Context): Boolean {
         if (!isDeviceOwner(ctx)) return false
         return try {
             val dpmFlag = dpm(ctx).getUserRestrictions(admin(ctx)).getBoolean(UserManager.DISALLOW_ADD_USER, false)
             val um = ctx.getSystemService(Context.USER_SERVICE) as UserManager
             dpmFlag || um.hasUserRestriction(UserManager.DISALLOW_ADD_USER)
-        } catch (_: Exception) {
-            false
-        }
+        } catch (_: Exception) { false }
     }
 
     fun lockMultiUserAndClonerNow(ctx: Context): String {
         if (!isDeviceOwner(ctx)) return "Requires Device Owner mode."
-        multiUserCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        multiUserCountdownRunnable = null
+        cancelCooldownAlarm(ctx.applicationContext, REQ_ALARM_MULTI)
         multiUserWindowRunnable?.let { timerHandler.removeCallbacks(it) }
         multiUserWindowRunnable = null
 
@@ -1865,43 +1943,27 @@ object PolicyController {
         if (Build.VERSION.SDK_INT >= 35) {
             try { dpm.addUserRestriction(admin, "no_add_private_profile") } catch (_: Exception) {}
         }
-        prefs(ctx).edit()
-            .putLong("multi_user_ready_at", 0L)
-            .putLong("multi_user_active_until", 0L)
-            .putInt("multi_user_countdown_hours", 0)
-            .commit()
+        prefs(ctx).edit().putLong("multi_user_ready_at", 0L).putLong("multi_user_active_until", 0L).putInt("multi_user_countdown_hours", 0).commit()
         return "Multiple Users, Guest Mode, System Cloner & Private Space locked."
     }
 
     fun startMultiUserUnlockCountdown(ctx: Context, hours: Int, onUpdate: () -> Unit) {
         val appCtx = ctx.applicationContext
-        val readyAt = System.currentTimeMillis() + (hours * 3600 * 1000L)
-        prefs(appCtx).edit()
-            .putLong("multi_user_ready_at", readyAt)
-            .putInt("multi_user_countdown_hours", hours)
-            .commit()
+        val durationMs = hours * 3600 * 1000L
+        val readyAt = getTrustedCurrentTimeMs(appCtx) + durationMs
+        prefs(appCtx).edit().putLong("multi_user_ready_at", readyAt).putInt("multi_user_countdown_hours", hours).commit()
 
-        multiUserCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        val runnable = Runnable {
-            val savedReady = prefs(appCtx).getLong("multi_user_ready_at", 0L)
-            if (savedReady == readyAt && System.currentTimeMillis() >= savedReady) {
-                sendTimerNotification(
-                    appCtx,
-                    "Multi-User / Cloner Unlock Ready",
-                    "Your $hours-hour countdown finished. Activate your 1-hour window during Daylight (7 AM - 6 PM).",
-                    1013
-                )
-                onUpdate()
-            }
-        }
-        multiUserCountdownRunnable = runnable
-        timerHandler.postDelayed(runnable, hours * 3600 * 1000L + 1000L)
+        scheduleCooldownAlarm(
+            appCtx, durationMs + 500L, REQ_ALARM_MULTI, "multi",
+            "Multi-User / Cloner Unlock Ready",
+            "Your $hours-hour countdown finished. Activate during Daylight (7 AM - 6 PM).",
+            1013, "VAULTS", "MULTI_USER"
+        )
         onUpdate()
     }
 
     fun cancelMultiUserCountdown(ctx: Context): String {
-        multiUserCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        multiUserCountdownRunnable = null
+        cancelCooldownAlarm(ctx.applicationContext, REQ_ALARM_MULTI)
         prefs(ctx).edit().putLong("multi_user_ready_at", 0L).putInt("multi_user_countdown_hours", 0).commit()
         return "Multi-User unlock countdown cancelled."
     }
@@ -1910,12 +1972,11 @@ object PolicyController {
         val appCtx = ctx.applicationContext
         if (!isDeviceOwner(appCtx)) return "Requires Device Owner mode."
         val readyAt = prefs(appCtx).getLong("multi_user_ready_at", 0L)
-        val now = System.currentTimeMillis()
+        val now = getTrustedCurrentTimeMs(appCtx)
         if (readyAt == 0L || now < readyAt) return "Countdown not finished yet."
-        if (!isDaylightWindow()) return "Blocked: Can only be unlocked in Daylight (7:00 AM - 6:00 PM)."
+        if (!isDaylightWindow(appCtx)) return "Blocked: Can only be unlocked in Daylight (7:00 AM - 6:00 PM)."
 
-        multiUserCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        multiUserCountdownRunnable = null
+        cancelCooldownAlarm(appCtx, REQ_ALARM_MULTI)
         multiUserWindowRunnable?.let { timerHandler.removeCallbacks(it) }
 
         val dpm = dpm(appCtx)
@@ -1926,23 +1987,14 @@ object PolicyController {
             try { dpm.clearUserRestriction(admin, "no_add_private_profile") } catch (_: Exception) {}
         }
 
-        val lockAt = now + (60 * 60 * 1000L)
-        prefs(appCtx).edit()
-            .putLong("multi_user_ready_at", 0L)
-            .putLong("multi_user_active_until", lockAt)
-            .putInt("multi_user_countdown_hours", 0)
-            .commit()
+        val lockAt = System.currentTimeMillis() + (60 * 60 * 1000L)
+        prefs(appCtx).edit().putLong("multi_user_ready_at", 0L).putLong("multi_user_active_until", lockAt).putInt("multi_user_countdown_hours", 0).commit()
 
         val runnable = Runnable {
             val savedUntil = prefs(appCtx).getLong("multi_user_active_until", 0L)
             if (savedUntil == lockAt && System.currentTimeMillis() >= savedUntil) {
                 checkAndRelockMultiUser(appCtx)
-                sendTimerNotification(
-                    appCtx,
-                    "Multi-User & System Cloner Relocked",
-                    "Your 1-hour Multi-User unlock window expired. Secondary spaces are locked again.",
-                    1014
-                )
+                sendTimerNotification(appCtx, "Multi-User & System Cloner Relocked", "Your 1-hour Multi-User unlock window expired.", 1014, navTab = "VAULTS", navCard = "MULTI_USER")
                 onUpdate()
             }
         }
@@ -1955,21 +2007,15 @@ object PolicyController {
     fun checkAndRelockMultiUser(ctx: Context) {
         if (!isDeviceOwner(ctx)) return
         val activeUntil = prefs(ctx).getLong("multi_user_active_until", 0L)
-        if (activeUntil > 0L && System.currentTimeMillis() >= activeUntil) {
-            lockMultiUserAndClonerNow(ctx)
-        }
+        if (activeUntil > 0L && System.currentTimeMillis() >= activeUntil) lockMultiUserAndClonerNow(ctx)
     }
 
-    // --- 8C. CLOCK-SAFE IN-APP REMOVE DEVICE OWNER (24H / 48H / 72H DAYLIGHT COOLDOWN) ---
+    // --- 8C. NETWORK-TIME & CLOCK-SAFE REMOVE DEVICE OWNER (DOZE-SAFE) ---
     fun getPreferredRemovalCooldownHours(ctx: Context): Int =
         prefs(ctx).getInt("preferred_remove_do_hours", 48).coerceIn(24, 72)
 
     fun setPreferredRemovalCooldownHours(ctx: Context, hours: Int): String {
-        val valid = when {
-            hours >= 72 -> 72
-            hours >= 48 -> 48
-            else -> 24
-        }
+        val valid = when { hours >= 72 -> 72; hours >= 48 -> 48; else -> 24 }
         val current = getPreferredRemovalCooldownHours(ctx)
         if (isSystemSealed(ctx) && valid < current) {
             return "Once sealed, you can only increase the removal cooldown (currently ${current}h)."
@@ -1980,21 +2026,18 @@ object PolicyController {
 
     private fun getBootCount(ctx: Context): Int = try {
         Settings.Global.getInt(ctx.contentResolver, Settings.Global.BOOT_COUNT, 0)
-    } catch (_: Exception) {
-        0
-    }
+    } catch (_: Exception) { 0 }
 
     fun getRemoveDoRemainingMs(ctx: Context): Long {
         val p = prefs(ctx)
-        val wallReadyAt = p.getLong("remove_do_ready_at", 0L)
-        if (wallReadyAt == 0L) return 0L
-        val wallRem = (wallReadyAt - System.currentTimeMillis()).coerceAtLeast(0L)
+        val targetUtc = p.getLong("remove_do_ready_at", 0L)
+        if (targetUtc == 0L) return 0L
         val startBoot = p.getInt("remove_do_start_boot", -1)
         val elapsedReadyAt = p.getLong("remove_do_elapsed_ready_at", 0L)
         return if (startBoot == getBootCount(ctx) && elapsedReadyAt > 0L) {
-            maxOf(wallRem, (elapsedReadyAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+            (elapsedReadyAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
         } else {
-            wallRem
+            (targetUtc - getTrustedCurrentTimeMs(ctx)).coerceAtLeast(0L)
         }
     }
 
@@ -2002,7 +2045,7 @@ object PolicyController {
         val appCtx = ctx.applicationContext
         val enforcedHours = maxOf(hours, getPreferredRemovalCooldownHours(appCtx))
         val durationMs = enforcedHours * 3600 * 1000L
-        val readyAt = System.currentTimeMillis() + durationMs
+        val readyAt = getTrustedCurrentTimeMs(appCtx) + durationMs
         val elapsedReadyAt = SystemClock.elapsedRealtime() + durationMs
 
         prefs(appCtx).edit()
@@ -2012,32 +2055,18 @@ object PolicyController {
             .putInt("remove_do_countdown_hours", enforcedHours)
             .commit()
 
-        removeDoCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        val runnable = Runnable {
-            val savedReady = prefs(appCtx).getLong("remove_do_ready_at", 0L)
-            if (savedReady == readyAt && getRemoveDoRemainingMs(appCtx) == 0L) {
-                sendTimerNotification(
-                    appCtx,
-                    "Device Owner Removal Ready",
-                    "Your $enforcedHours-hour countdown finished. Open LockSight between 7 AM and 6 PM to confirm.",
-                    1015
-                )
-                onUpdate()
-            }
-        }
-        removeDoCountdownRunnable = runnable
-        timerHandler.postDelayed(runnable, durationMs + 1000L)
+        scheduleCooldownAlarm(
+            appCtx, durationMs + 500L, REQ_ALARM_REMOVE_DO, "remove_do",
+            "Device Owner Removal Ready",
+            "Your $enforcedHours-hour countdown finished. Tap to confirm during Daylight (7 AM - 6 PM).",
+            1015, "VAULTS", "REMOVE_DO"
+        )
         onUpdate()
     }
 
     fun cancelRemoveDeviceOwnerCountdown(ctx: Context): String {
-        removeDoCountdownRunnable?.let { timerHandler.removeCallbacks(it) }
-        removeDoCountdownRunnable = null
-        prefs(ctx).edit()
-            .putLong("remove_do_ready_at", 0L)
-            .putLong("remove_do_elapsed_ready_at", 0L)
-            .putInt("remove_do_countdown_hours", 0)
-            .commit()
+        cancelCooldownAlarm(ctx.applicationContext, REQ_ALARM_REMOVE_DO)
+        prefs(ctx).edit().putLong("remove_do_ready_at", 0L).putLong("remove_do_elapsed_ready_at", 0L).putInt("remove_do_countdown_hours", 0).commit()
         return "Device Owner removal countdown cancelled."
     }
 
@@ -2046,8 +2075,14 @@ object PolicyController {
         if (!isSystemSealed(ctx)) return true
         val p = prefs(ctx)
         val hasCountdown = p.getLong("remove_do_ready_at", 0L) > 0L
-        val removeReady = hasCountdown && getRemoveDoRemainingMs(ctx) == 0L
-        return isDaylightWindow() && removeReady
+        if (!hasCountdown || getRemoveDoRemainingMs(ctx) > 0L) return false
+
+        val rebooted = p.getInt("remove_do_start_boot", -1) != getBootCount(ctx)
+        if (rebooted && !hasVerifiedNetworkTimeThisBoot(ctx)) {
+            syncTrustedNetworkTimeAsync(ctx)
+            return false
+        }
+        return isDaylightWindow(ctx)
     }
 
     @Suppress("DEPRECATION")
@@ -2055,7 +2090,7 @@ object PolicyController {
         val appCtx = ctx.applicationContext
         if (!isDeviceOwner(appCtx)) return false to "LockSight is not currently Device Owner."
         if (!canRelinquishDeviceOwnerNow(appCtx)) {
-            return false to "Locked: Complete the ${getPreferredRemovalCooldownHours(appCtx)}-hour countdown and confirm during Daylight (7 AM - 6 PM)."
+            return false to "Locked: Complete the ${getPreferredRemovalCooldownHours(appCtx)}-hour countdown (with internet time verified) during Daylight (7 AM - 6 PM)."
         }
 
         val dpm = dpm(appCtx)
@@ -2064,11 +2099,10 @@ object PolicyController {
 
         cancelSafePayAlarms(appCtx)
         cancelAccessibilityWatchdogAlert(appCtx)
-        listOf(
-            adBypassRunnable, aiCooldownRunnable, fullVpnCountdownRunnable, fullVpnWindowRunnable,
-            adbCountdownRunnable, adbWindowRunnable, multiUserCountdownRunnable,
-            multiUserWindowRunnable, removeDoCountdownRunnable
-        ).forEach { r -> r?.let { timerHandler.removeCallbacks(it) } }
+        listOf(REQ_ALARM_AI, REQ_ALARM_VPN, REQ_ALARM_ADB, REQ_ALARM_MULTI, REQ_ALARM_REMOVE_DO)
+            .forEach { cancelCooldownAlarm(appCtx, it) }
+        listOf(adBypassRunnable, fullVpnWindowRunnable, adbWindowRunnable, multiUserWindowRunnable)
+            .forEach { r -> r?.let { timerHandler.removeCallbacks(it) } }
         setAlwaysOnDpiVpn(appCtx, false)
         try { appCtx.startService(Intent(appCtx, LocalPacketVpnService::class.java).putExtra("mode", "STOP")) } catch (_: Exception) {}
         try { appCtx.stopService(Intent(appCtx, SafePayWatcherService::class.java)) } catch (_: Exception) {}
@@ -2098,37 +2132,24 @@ object PolicyController {
         try { dpm.setUninstallBlocked(admin, appCtx.packageName, false) } catch (_: Exception) {}
 
         val restrictionsToClear = listOf(
-            UserManager.DISALLOW_CONFIG_PRIVATE_DNS,
-            UserManager.DISALLOW_CONFIG_VPN,
-            UserManager.DISALLOW_DEBUGGING_FEATURES,
-            UserManager.DISALLOW_ADD_USER,
-            UserManager.DISALLOW_ADD_MANAGED_PROFILE,
-            UserManager.DISALLOW_INSTALL_APPS,
-            UserManager.DISALLOW_BLUETOOTH_SHARING,
-            UserManager.DISALLOW_CONFIG_DATE_TIME,
-            UserManager.DISALLOW_SAFE_BOOT,
-            UserManager.DISALLOW_FACTORY_RESET
+            UserManager.DISALLOW_CONFIG_PRIVATE_DNS, UserManager.DISALLOW_CONFIG_VPN,
+            UserManager.DISALLOW_DEBUGGING_FEATURES, UserManager.DISALLOW_ADD_USER,
+            UserManager.DISALLOW_ADD_MANAGED_PROFILE, UserManager.DISALLOW_INSTALL_APPS,
+            UserManager.DISALLOW_BLUETOOTH_SHARING, UserManager.DISALLOW_CONFIG_DATE_TIME,
+            UserManager.DISALLOW_SAFE_BOOT, UserManager.DISALLOW_FACTORY_RESET
         )
         for (r in restrictionsToClear) {
             try { dpm.clearUserRestriction(admin, r) } catch (_: Exception) {}
         }
-        if (Build.VERSION.SDK_INT >= 34) {
-            try { dpm.clearUserRestriction(admin, "no_add_clone_profile") } catch (_: Exception) {}
-        }
-        if (Build.VERSION.SDK_INT >= 35) {
-            try { dpm.clearUserRestriction(admin, "no_add_private_profile") } catch (_: Exception) {}
-        }
+        if (Build.VERSION.SDK_INT >= 34) try { dpm.clearUserRestriction(admin, "no_add_clone_profile") } catch (_: Exception) {}
+        if (Build.VERSION.SDK_INT >= 35) try { dpm.clearUserRestriction(admin, "no_add_private_profile") } catch (_: Exception) {}
 
         try {
             dpm.setGlobalSetting(admin, "private_dns_mode", "opportunistic")
             dpm.setGlobalSetting(admin, "private_dns_specifier", "")
         } catch (_: Exception) {}
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            try { dpm.setBackupServiceEnabled(admin, true) } catch (_: Exception) {}
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            try { dpm.setOrganizationName(admin, null) } catch (_: Exception) {}
-        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) try { dpm.setBackupServiceEnabled(admin, true) } catch (_: Exception) {}
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) try { dpm.setOrganizationName(admin, null) } catch (_: Exception) {}
 
         p.edit()
             .putBoolean("system_sealed", false)
@@ -2281,39 +2302,22 @@ object PolicyController {
     fun getDynamicTorrentClients(ctx: Context): Set<String> {
         return try {
             val pm = ctx.packageManager
-            val magnetIntent = Intent(
-                Intent.ACTION_VIEW,
-                Uri.parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
-            )
-            val magnetApps = pm.queryIntentActivities(magnetIntent, PackageManager.MATCH_ALL)
-                .map { it.activityInfo.packageName }.toSet()
+            val magnetIntent = Intent(Intent.ACTION_VIEW, Uri.parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"))
+            val magnetApps = pm.queryIntentActivities(magnetIntent, PackageManager.MATCH_ALL).map { it.activityInfo.packageName }.toSet()
 
-            val torrentFileIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(Uri.parse("file:///test.torrent"), "application/x-bittorrent")
-            }
-            val torrentFileApps = pm.queryIntentActivities(torrentFileIntent, PackageManager.MATCH_ALL)
-                .map { it.activityInfo.packageName }.toSet()
+            val torrentFileIntent = Intent(Intent.ACTION_VIEW).apply { setDataAndType(Uri.parse("file:///test.torrent"), "application/x-bittorrent") }
+            val torrentFileApps = pm.queryIntentActivities(torrentFileIntent, PackageManager.MATCH_ALL).map { it.activityInfo.packageName }.toSet()
 
             val imageOrTextHandlers = (
-                    pm.queryIntentActivities(
-                        Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///test.jpg"), "image/jpeg"),
-                        PackageManager.MATCH_ALL
-                    ) + pm.queryIntentActivities(
-                        Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///test.txt"), "text/plain"),
-                        PackageManager.MATCH_ALL
-                    )
+                    pm.queryIntentActivities(Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///test.jpg"), "image/jpeg"), PackageManager.MATCH_ALL) +
+                            pm.queryIntentActivities(Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("file:///test.txt"), "text/plain"), PackageManager.MATCH_ALL)
                     ).map { it.activityInfo.packageName }.toSet()
 
-            val safeTokens = listOf(
-                "imageresizer", "toolbox", "termux", "files", "filemanager", "documentsui",
-                "zarchiver", "gallery", "photos", "music", "audio", "poweramp", "musicolet", "mediainfo"
-            )
+            val safeTokens = listOf("imageresizer", "toolbox", "termux", "files", "filemanager", "documentsui", "zarchiver", "gallery", "photos", "music", "audio", "poweramp", "musicolet", "mediainfo")
 
             val verifiedTorrentFiles = torrentFileApps.filter { pkg ->
                 val lower = pkg.lowercase()
-                if (pkg == ctx.packageName || imageOrTextHandlers.contains(pkg) || safeTokens.any { lower.contains(it) }) {
-                    return@filter false
-                }
+                if (pkg == ctx.packageName || imageOrTextHandlers.contains(pkg) || safeTokens.any { lower.contains(it) }) return@filter false
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         val cat = pm.getApplicationInfo(pkg, 0).category
@@ -2330,7 +2334,6 @@ object PolicyController {
         } catch (_: Exception) { emptySet() }
     }
 
-    /** Dynamically detects ALL UPI payment apps installed now or in the future via upi://pay intent! */
     private fun getDynamicUpiApps(ctx: Context): Set<String> {
         return try {
             val pm = ctx.packageManager
@@ -2343,9 +2346,7 @@ object PolicyController {
                             !lower.contains("whatsapp") && !lower.contains("amazon")
                 }
                 .toSet()
-        } catch (_: Exception) {
-            emptySet()
-        }
+        } catch (_: Exception) { emptySet() }
     }
 
     fun getCachedBrowserPackages(ctx: Context): Set<String> = cachedBrowsers ?: refreshCachedBrowsers(ctx)
@@ -2384,16 +2385,12 @@ object PolicyController {
             return
         }
         Thread {
-            val fresh = if (isGames) {
-                getEligibleGameApps(ctx.applicationContext).also { cachedEligibleGames = it }
-            } else {
-                getEligibleBankingApps(ctx.applicationContext).also { cachedEligibleBanks = it }
-            }
+            val fresh = if (isGames) getEligibleGameApps(ctx.applicationContext).also { cachedEligibleGames = it }
+            else getEligibleBankingApps(ctx.applicationContext).also { cachedEligibleBanks = it }
             timerHandler.post { onReady(fresh) }
         }.start()
     }
 
-    /** Strictly Payment & Bank apps ONLY for Auto Safe Pay (Zero loophole — excludes Drive/Excel/Musicolet/overlays!). */
     fun getStrictPaymentAppsFastAsync(ctx: Context, onReady: (List<Pair<String, String>>) -> Unit) {
         val cached = cachedStrictPayments
         if (cached != null) {
@@ -2417,10 +2414,7 @@ object PolicyController {
                 .distinct()
                 .filter { it != appCtx.packageName && it != "com.android.settings" }
                 .mapNotNull { pkg ->
-                    try {
-                        val label = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
-                        label to pkg
-                    } catch (_: Exception) { null }
+                    try { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() to pkg } catch (_: Exception) { null }
                 }
                 .sortedBy { it.first.lowercase() }
             timerHandler.post { onReady(apps) }
@@ -2439,10 +2433,18 @@ object PolicyController {
         return forbiddenKeywords.any { lower.contains(it) }
     }
 
+    private fun isGameApp(info: ApplicationInfo): Boolean {
+        val lower = info.packageName.lowercase()
+        @Suppress("DEPRECATION")
+        val flagged = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && info.category == ApplicationInfo.CATEGORY_GAME) ||
+                (info.flags and ApplicationInfo.FLAG_IS_GAME) != 0
+        return flagged || lower.contains("pubg") || lower.contains("bgmi") ||
+                lower.contains("krafton") || lower.contains("tencent") || lower.contains("garena")
+    }
+
     fun getEligibleGameApps(ctx: Context): List<Pair<String, String>> {
         val pm = ctx.packageManager
         val installed = pm.getInstalledApplications(0)
-        // Strict keywords (fixed "ea." -> "com.ea." so MediaInfo never matches!)
         val gameAndEmulatorKeywords = listOf(
             "dominations", "bgmi", "pubg", "tencent", "krafton", "activision", "supercell",
             "garena", "riot", "mihoyo", "hoyoverse", "epicgames", "roblox", "minecraft", "com.ea.",
@@ -2460,17 +2462,13 @@ object PolicyController {
                 val lower = pkg.lowercase()
                 val labelLower = pm.getApplicationLabel(info).toString().lowercase()
                 val isSystemApp = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                @Suppress("DEPRECATION")
-                val isFlaggedGame = info.category == ApplicationInfo.CATEGORY_GAME ||
-                        (info.flags and ApplicationInfo.FLAG_IS_GAME) != 0
                 !isForbiddenMediaOrSocialApp(ctx, pkg) && !isSystemApp &&
-                        (isFlaggedGame || gameAndEmulatorKeywords.any { lower.contains(it) || labelLower.contains(it) })
+                        (isGameApp(info) || gameAndEmulatorKeywords.any { lower.contains(it) || labelLower.contains(it) })
             }
             .map { pm.getApplicationLabel(it).toString() to it.packageName }
             .sortedBy { it.first.lowercase() }
     }
 
-    /** Strict UPI & Bank Apps ONLY for Auto Safe Pay (uses dynamic upi://pay + verified banking tokens). */
     fun getEligiblePaymentAppsForSafePay(ctx: Context): List<Pair<String, String>> {
         val pm = ctx.packageManager
         val dynamicUpi = getDynamicUpiApps(ctx)
@@ -2489,11 +2487,10 @@ object PolicyController {
             "com.paypal.android.p2pmobile", "com.revolut.revolut", "com.transferwise.android",
             "com.venmo", "com.squareup.cash", "com.chase.sig.android"
         )
-        // Strict tokens: NO bare "sbi", NO bare "cred", NO "docs/excel/keep/word/scanner"!
         val strictBankTokens = listOf(
             "bank", ".upi", "upiapp", "paisa", "phonepe", "paytm", "indusmobile", "bhim", "yono",
-            "imobile", "dreamplug", "mobikwik", "super.payments", "jiofinance", "bajajfinserv",
-            "kotak", "hdfc", "icici", "axis.mobile", "canarabank", "com.sbi.", "idfcfirst",
+            "icici.bank.imobile", "imobilepay", "dreamplug", "mobikwik", "super.payments", "jiofinance",
+            "bajajfinserv", "kotak", "hdfc", "icici", "axis.mobile", "canarabank", "com.sbi.", "idfcfirst",
             "fedmobile", "yesbank", "rblbank", "bobworld", "freecharge", "fampay", "money.jupiter",
             "epifi", "paypal", "revolut", "monzo", "venmo", "cashapp", "walletnfcrel",
             "zerodha", "groww", "upstox", "angelbroking"
@@ -2503,6 +2500,7 @@ object PolicyController {
             .filter { info ->
                 val pkg = info.packageName
                 if (pm.getLaunchIntentForPackage(pkg) == null) return@filter false
+                if (isGameApp(info)) return@filter false
                 val lower = pkg.lowercase()
                 if (pkg == ctx.packageName || isForbiddenMediaOrSocialApp(ctx, pkg)) return@filter false
                 if (lower.contains("overlay") || lower.contains("credentialmanager") ||
@@ -2519,7 +2517,6 @@ object PolicyController {
             .sortedBy { it.first.lowercase() }
     }
 
-    /** Banking, KYC & Document apps for Aegis AI exclusion (clean, zero Musicolet/overlays/OSee!). */
     fun getEligibleBankingApps(ctx: Context): List<Pair<String, String>> {
         val pm = ctx.packageManager
         val strictPayments = getEligiblePaymentAppsForSafePay(ctx).map { it.second }.toSet()
@@ -2538,16 +2535,45 @@ object PolicyController {
             .filter { info ->
                 val pkg = info.packageName
                 if (pm.getLaunchIntentForPackage(pkg) == null) return@filter false
+                if (isGameApp(info)) return@filter false
                 val lower = pkg.lowercase()
                 if (pkg == ctx.packageName || isForbiddenMediaOrSocialApp(ctx, pkg)) return@filter false
                 if (lower.contains("overlay") || lower.contains("credentialmanager") || lower.contains("ocrscanner")) return@filter false
 
-                strictPayments.contains(pkg) ||
-                        kycAndDocPkgs.contains(pkg) ||
-                        kycTokens.any { lower.contains(it) }
+                strictPayments.contains(pkg) || kycAndDocPkgs.contains(pkg) || kycTokens.any { lower.contains(it) }
             }
             .map { pm.getApplicationLabel(it).toString() to it.packageName }
             .sortedBy { it.first.lowercase() }
+    }
+
+    // --- 11. ALL-BRAND ZEN SANCTUARY LOCKTASK + EMERGENCY DIALER ---
+    private fun getResolvedDialerPackages(ctx: Context): Set<String> {
+        val result = mutableSetOf(
+            ctx.packageName,
+            "com.android.dialer",
+            "com.google.android.dialer",
+            "com.android.phone",
+            "com.android.server.telecom",
+            "com.android.incallui",
+            "com.oplus.dialer",
+            "com.samsung.android.dialer",
+            "com.samsung.android.incallui",
+            "com.vivo.dialer",
+            "com.android.contacts"
+        )
+        try {
+            val tm = ctx.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+            tm?.defaultDialerPackage?.let { if (it.isNotBlank()) result.add(it) }
+        } catch (_: Exception) {}
+
+        val pm = ctx.packageManager
+        try {
+            pm.queryIntentActivities(Intent(Intent.ACTION_DIAL, Uri.parse("tel:112")), PackageManager.MATCH_ALL)
+                .forEach { result.add(it.activityInfo.packageName) }
+            pm.queryIntentActivities(Intent("com.android.phone.EmergencyDialer.DIAL"), PackageManager.MATCH_ALL)
+                .forEach { result.add(it.activityInfo.packageName) }
+        } catch (_: Exception) {}
+        return result
     }
 
     fun enableZenLockTaskPermission(ctx: Context) {
@@ -2555,10 +2581,39 @@ object PolicyController {
         try {
             val dpm = dpm(ctx)
             val admin = admin(ctx)
-            dpm.setLockTaskPackages(admin, arrayOf(ctx.packageName, "com.android.dialer", "com.google.android.dialer"))
+            dpm.setLockTaskPackages(admin, getResolvedDialerPackages(ctx).toTypedArray())
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 dpm.setLockTaskFeatures(admin, DevicePolicyManager.LOCK_TASK_FEATURE_NONE)
             }
         } catch (_: Exception) {}
+    }
+
+    fun launchEmergencyDialer(ctx: Context): Boolean {
+        val attempts = listOf(
+            Intent("com.android.phone.EmergencyDialer.DIAL").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            Intent(Intent.ACTION_DIAL, Uri.parse("tel:")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            Intent(Intent.ACTION_DIAL).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        for (intent in attempts) {
+            try {
+                if (intent.resolveActivity(ctx.packageManager) != null) {
+                    ctx.startActivity(intent)
+                    return true
+                }
+            } catch (_: Exception) {}
+        }
+        try {
+            val tm = ctx.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+            val defaultDialer = tm?.defaultDialerPackage
+            if (!defaultDialer.isNullOrBlank()) {
+                val launch = ctx.packageManager.getLaunchIntentForPackage(defaultDialer)
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ctx.startActivity(launch)
+                    return true
+                }
+            }
+        } catch (_: Exception) {}
+        return false
     }
 }

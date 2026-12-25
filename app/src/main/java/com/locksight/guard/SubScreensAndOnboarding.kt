@@ -33,7 +33,7 @@ import androidx.compose.ui.unit.sp
 import java.util.Locale
 
 // =========================================================================
-// 1. FIRST-LAUNCH ONBOARDING WIZARD (CLEAN DEVICE OWNER CELEBRATION + SHIZUKU)
+// 1. FIRST-LAUNCH ONBOARDING WIZARD (SHIZUKU + UNIVERSAL EXTRA-USER CLEANER)
 // =========================================================================
 @Composable
 fun OnboardingScreen(
@@ -45,6 +45,7 @@ fun OnboardingScreen(
 ) {
     val ctx = LocalContext.current
     var step by remember(state.onboardingStartStep) { mutableStateOf(state.onboardingStartStep) }
+    var showRemoveExtraUsersConfirm by remember { mutableStateOf(false) }
     val totalSteps = 4
 
     Column(
@@ -132,7 +133,6 @@ fun OnboardingScreen(
 
                 1 -> {
                     if (state.isOwner) {
-                        // Clean celebratory view when Device Owner is already active (e.g., via Setup-LockSight.bat)
                         GlassCard(borderColor = LSColors.Emerald.copy(alpha = 0.55f)) {
                             Column(
                                 modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),
@@ -159,12 +159,12 @@ fun OnboardingScreen(
                     } else {
                         Text("Activate Enterprise Shield", color = LSColors.TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
                         Text(
-                            text = "LockSight activates Device Owner without removing your Google or WhatsApp accounts. Just delete any Clone/Dual Apps first.",
+                            text = "LockSight activates Device Owner without removing your Google or WhatsApp accounts. Only extra secondary profiles (Clone Apps User 999, Private Space User 10/12, Guest, or Secure Folder) need to be cleared first.",
                             color = LSColors.TextSecondary,
                             fontSize = 13.sp
                         )
 
-                        GlassCard(borderColor = LSColors.Cyan.copy(alpha = 0.4f)) {
+                        GlassCard(borderColor = if (state.shizukuExtraUsersDetected != null) LSColors.Amber.copy(alpha = 0.65f) else LSColors.Cyan.copy(alpha = 0.4f)) {
                             CardHeaderRow(Icons.Rounded.RocketLaunch, LSColors.Cyan, "Option 1: On-Device via Shizuku (No PC)", "Pair Shizuku once from your notification shade")
                             val shizukuInstalled = ShizukuHelper.isShizukuInstalled(ctx)
                             val shizukuRunning = state.isShizukuReady
@@ -178,11 +178,50 @@ fun OnboardingScreen(
                             } else if (!hasPerm) {
                                 PrimaryActionButton("Grant Shizuku Permission", LSColors.Blue) { ShizukuHelper.requestPermission() }
                             } else {
+                                if (state.shizukuExtraUsersDetected != null) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = LSColors.Amber.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, LSColors.Amber.copy(alpha = 0.45f))
+                                    ) {
+                                        Text(
+                                            text = "Extra profile detected: ${state.shizukuExtraUsersDetected}. Tap below to stop & remove it cleanly, then tap Activate again.",
+                                            color = LSColors.Amber,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(10.dp)
+                                        )
+                                    }
+                                    PrimaryActionButton(
+                                        text = if (state.shizukuCleaningUsers) "Stopping & Removing Extra Users..." else "Remove Extra Users (999 / 10 / Private Space)",
+                                        containerColor = LSColors.Amber,
+                                        enabled = !state.shizukuCleaningUsers && !state.shizukuBusy,
+                                        icon = Icons.Rounded.CleaningServices
+                                    ) { showRemoveExtraUsersConfirm = true }
+                                }
+
                                 PrimaryActionButton(
                                     text = if (state.shizukuBusy) "Activating... Keep Screen Unlocked" else "Activate LockSight via Shizuku",
                                     containerColor = LSColors.Emerald,
-                                    enabled = !state.shizukuBusy
+                                    enabled = !state.shizukuBusy && !state.shizukuCleaningUsers
                                 ) { vm.runShizukuActivation { msg -> onToast(msg) } }
+
+                                if (state.shizukuExtraUsersDetected == null) {
+                                    OutlinedButton(
+                                        onClick = { showRemoveExtraUsersConfirm = true },
+                                        enabled = !state.shizukuCleaningUsers && !state.shizukuBusy,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.CleaningServices, null, modifier = Modifier.size(16.dp), tint = LSColors.Amber)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = if (state.shizukuCleaningUsers) "Checking & Cleaning..." else "Clean Extra Profiles (User 999 / 10 / 12)",
+                                            fontSize = 12.sp,
+                                            color = LSColors.Amber
+                                        )
+                                    }
+                                }
                             }
                             if (state.shizukuStatusText.isNotBlank()) {
                                 Text(state.shizukuStatusText, color = LSColors.Cyan, fontSize = 12.sp)
@@ -190,9 +229,9 @@ fun OnboardingScreen(
                         }
 
                         GlassCard {
-                            CardHeaderRow(Icons.Rounded.Terminal, LSColors.Violet, "Option 2: 1-Click Windows PC Installer", "Fastest USB setup with Play Store flag")
+                            CardHeaderRow(Icons.Rounded.Terminal, LSColors.Violet, "Option 2: 1-Click Windows PC Installer", "Auto-cleans extra users & sets Play Store flag")
                             Text(
-                                text = "Extract LockSight-Full-Installer-Windows.zip on your PC, connect via USB Debugging, and double-click Setup-LockSight.bat. Your accounts stay signed in.",
+                                text = "Extract LockSight-Full-Installer-Windows.zip on your PC, connect via USB Debugging, and double-click Setup-LockSight.bat. It checks for leftover extra users (User 999/10/12) automatically and keeps your User 0 accounts signed in.",
                                 color = LSColors.TextSecondary,
                                 fontSize = 12.5.sp
                             )
@@ -210,7 +249,7 @@ fun OnboardingScreen(
                     OnboardingPermCard("Accessibility Guard (Aegis AI & URL)", state.isAccEnabled, "Required for offline vision protection and keyword blocking.") {
                         ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     }
-                    OnboardingPermCard("Notifications Permission", state.hasNotifPerm, "Shows countdown completion alerts and Watchdog warnings.") {
+                    OnboardingPermCard("Notifications Permission", state.hasNotifPerm, "Shows countdown completion alerts, daily reminders, and Watchdog warnings.") {
                         onRequestNotifPerm()
                     }
                     OnboardingPermCard("Usage Access (Auto Safe Pay)", state.hasUsageStats, "Lets LockSight pause Accessibility automatically for UPI apps and restore it instantly when you exit.") {
@@ -230,7 +269,7 @@ fun OnboardingScreen(
                         Icon(Icons.Rounded.VerifiedUser, null, tint = LSColors.Emerald, modifier = Modifier.size(72.dp))
                         Text("You Are Ready!", color = LSColors.TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
                         Text(
-                            text = "Open the Shield tab to seal your NextDNS ID, and visit Vaults to configure Auto Safe Pay, VPN Lock, Focus Mode, and your removal cooldown.",
+                            text = "Open the Shield tab to seal your NextDNS ID, visit Vaults to configure Auto Safe Pay, VPN Lock, and Focus Mode, and add LockSight's Safe Pay Widget to your Home Screen.",
                             color = LSColors.TextSecondary,
                             fontSize = 14.sp,
                             textAlign = TextAlign.Center
@@ -254,6 +293,18 @@ fun OnboardingScreen(
                 Text(if (step == totalSteps - 1) "Enter Dashboard" else "Continue", fontWeight = FontWeight.Bold)
             }
         }
+    }
+
+    if (showRemoveExtraUsersConfirm) {
+        LockConfirmDialog(
+            title = "Remove All Secondary / Clone Profiles?",
+            message = "Android blocks Device Owner whenever any extra user exists: Clone/Dual Apps (User 999), Private Space or Guest (User 10/12), or Samsung Dual Messenger/Secure Folder (User 95/150).\n\nRemoving them clears data ONLY inside those secondary profiles while your primary User 0 apps, photos, chats, and Google accounts stay 100% safe.\n\nVivo/iQOO tip: If your phone blocks shell removal of Private Space, reset/delete Private Space in Android Settings and do NOT open Private Space again before activating.",
+            checkboxLabel = "I backed up any cloned/private profile data and want to remove extra users.",
+            confirmText = "Remove Now",
+            confirmColor = LSColors.Amber,
+            onDismiss = { showRemoveExtraUsersConfirm = false },
+            onConfirm = { vm.runShizukuRemoveExtraUsers { msg -> onToast(msg) } }
+        )
     }
 }
 
@@ -314,7 +365,7 @@ fun ChecklistScreen(
         ) { ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
 
         ChecklistStepCard(3, "Notifications Permission", state.hasNotifPerm,
-            if (state.hasNotifPerm) "Timer alerts and Watchdog warnings are active." else "Allow notifications so countdowns and Watchdog alerts appear.",
+            if (state.hasNotifPerm) "Timer alerts, daily reminders, and Watchdog warnings are active." else "Allow notifications so countdowns and Watchdog alerts appear.",
             if (!state.hasNotifPerm) "Grant Permission" else null
         ) { onRequestNotifPerm() }
 
@@ -324,14 +375,17 @@ fun ChecklistScreen(
             if (!state.isBgUnrestricted) "Open App Info" else null
         ) { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
 
-        ChecklistStepCard(5, "NextDNS Profile Configured", hasCustomDns,
-            if (hasCustomDns) "Saved: ${PolicyController.getActiveMainDns(ctx)}" else "Enter your NextDNS profile ID on the Shield tab.",
-            if (!hasCustomDns) "Jump to NextDNS Setup" else null
-        ) { vm.navigateToCard(MainTab.SHIELD, "DNS") }
+        ChecklistStepCard(5, "Auto Safe Pay (Usage Access)", state.hasUsageStats,
+            if (state.hasUsageStats) "Usage Access active for hands-free UPI & banking Safe Pay." else "Grant Usage Access so Safe Pay pauses Accessibility while trusted payment apps are open.",
+            if (!state.hasUsageStats) "Grant Usage Access" else null
+        ) {
+            try { ctx.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) {}
+        }
 
-        ChecklistStepCard(6, "Private DNS Menu Locked", state.isDnsLocked,
-            if (state.isDnsLocked) "Android Private DNS menu is locked." else "Seal NextDNS on the Shield tab to lock Private DNS.",
-            if (!state.isDnsLocked) "Jump to NextDNS Setup" else null
+        val dnsSealedAndLocked = hasCustomDns && state.isDnsLocked
+        ChecklistStepCard(6, "NextDNS Sealed & Private DNS Locked", dnsSealedAndLocked,
+            if (dnsSealedAndLocked) "Sealed & Locked: ${PolicyController.getActiveMainDns(ctx)}" else "Enter your NextDNS profile ID and seal Private DNS on the Shield tab.",
+            if (!dnsSealedAndLocked) "Jump to NextDNS Setup" else null
         ) { vm.navigateToCard(MainTab.SHIELD, "DNS") }
 
         ChecklistStepCard(7, "Third-Party VPN Bypass Locked", state.isVpnLocked,
@@ -339,8 +393,10 @@ fun ChecklistScreen(
             if (state.isOwner && !state.isVpnLocked) "Jump to VPN Lock Card" else null
         ) { vm.navigateToCard(MainTab.VAULTS, "VPN") }
 
-        ChecklistStepCard(8, "Uninstall & Force-Stop Protection", state.isUninstallBlocked,
-            if (state.isUninstallBlocked) "Protected at the Android OS level." else "Activates automatically when NextDNS is sealed.",
+        val removalLocked = state.isSealed && state.isUninstallBlocked
+        ChecklistStepCard(8, "Removal Cooldown & Uninstall Sealed", removalLocked,
+            if (removalLocked) "Device Owner removal is locked behind your ${state.removeDoPreferredHours}h Daytime cooldown."
+            else "Sealing NextDNS locks Device Owner removal behind your ${state.removeDoPreferredHours}h Daytime timer.",
             null
         ) {}
 
@@ -364,7 +420,7 @@ private fun ChecklistStepCard(num: Int, title: String, passed: Boolean, desc: St
 }
 
 // =========================================================================
-// 3. UPDATED FEATURES & DAILY PLAYBOOK SCREEN (v1.4.0 COMPLETE)
+// 3. COMPLETE v1.5.0 FEATURES & DAILY PLAYBOOK SCREEN (HUMAN-WRITTEN)
 // =========================================================================
 @Composable
 fun FeaturesScreen() {
@@ -376,51 +432,53 @@ fun FeaturesScreen() {
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         GlassCard(borderColor = LSColors.Cyan.copy(alpha = 0.4f)) {
-            CardHeaderRow(Icons.Rounded.AutoAwesome, LSColors.Cyan, "LockSight v1.4.0 Architecture", "Zero subscriptions • Zero cloud tracking • Built for real life")
+            CardHeaderRow(Icons.Rounded.AutoAwesome, LSColors.Cyan, "LockSight Architecture", "Zero subscriptions • Zero cloud tracking • Built for real life")
             Text(
-                text = "LockSight closes technical loopholes at the Android Enterprise Device Owner level while keeping your phone fast and completely normal for gaming, UPI payments, banking, and daily focus.",
+                text = "LockSight seals Android bypass loopholes at the Enterprise Device Owner level while keeping your phone fast and completely usable for gaming, UPI payments, banking, and daily focus.",
                 color = LSColors.TextSecondary,
                 fontSize = 13.sp
             )
         }
 
-        SectionTitle("Quick Settings Tiles (Notification Shade)")
+        SectionTitle("Home Screen Widgets & Quick Settings Tiles")
         GlassCard {
-            FeatureItemRow(Icons.Rounded.CreditCard, LSColors.Emerald, "Safe Pay Clean Launcher Tile", "Opens a 1-tap popup showing all your selected UPI and banking apps. Pauses Accessibility first, resets stale GPay warnings without wiping data, and snaps protection right back ON when you exit.")
+            FeatureItemRow(Icons.Rounded.Widgets, LSColors.Emerald, "Customizable 6-App Safe Pay Home Widget", "Long-press your Home Screen -> Widgets -> LockSight Safe Pay. Choose up to 6 UPI or banking apps under Vaults -> Safe Pay Widget Apps and launch them silently with zero UI flash.")
             HorizontalDivider(color = LSColors.BorderSubtle)
-            FeatureItemRow(Icons.Rounded.Timer, LSColors.Cyan, "Ad-Wall 15m Tile", "Switches to your ad-bypass NextDNS profile for 15 minutes (or pick 10m / 30m / 1h on Home) so ad-gated links load while adult sites stay 100% blocked.")
+            FeatureItemRow(Icons.Rounded.Widgets, LSColors.Cyan, "Zero-Launch Quick Controls Home Widget", "Toggle Ad-Wall 15m Bypass and DPI Packet Splitter straight from your Home Screen without ever opening LockSight's main dashboard.")
             HorizontalDivider(color = LSColors.BorderSubtle)
-            FeatureItemRow(Icons.Rounded.Bolt, LSColors.Violet, "DPI Splitter Tile", "Starts local SNI packet fragmentation via Device Owner Always-On VPN to bypass ISP throttling without ever unlocking third-party VPN apps.")
+            FeatureItemRow(Icons.Rounded.CreditCard, LSColors.Emerald, "3 Quick Settings Tiles (Notification Shade)", "Pull down Quick Settings to toggle Ad-Wall 15m, DPI Splitter, or open the Safe Pay Clean Launcher popup from anywhere.")
         }
 
-        SectionTitle("8 Core Protection & Productivity Layers")
+        SectionTitle("9 Core Protection & Discipline Layers")
         GlassCard {
-            FeatureItemRow(Icons.Rounded.RocketLaunch, LSColors.Blue, "1. No-Account-Removal Activation (PC & Shizuku)", "Activates Enterprise Device Owner without removing Google or WhatsApp accounts, and tags LockSight with the Google Play Store installer flag for smooth banking compatibility.")
+            FeatureItemRow(Icons.Rounded.RocketLaunch, LSColors.Blue, "1. No-Account-Removal Setup & Universal Extra-User Cleaner", "Activates Enterprise Device Owner via Direct Binder IPC (Windows PC, on-device Shizuku, or Manual ADB) without removing User 0 accounts, cleans leftover extra profiles (User 999, 10, 12, 95, 150), and applies the Google Play Store installer flag.")
             HorizontalDivider(color = LSColors.BorderSubtle)
-            FeatureItemRow(Icons.Rounded.Public, LSColors.Cyan, "2. Kernel Private DNS & 15-Day Dual Rotation", "Locks Android's native Private DNS menu with 0ms gaming ping impact and rotates between two free NextDNS accounts for 600,000 free queries/month.")
+            FeatureItemRow(Icons.Rounded.Public, LSColors.Cyan, "2. Kernel Private DNS, Dual Rotation & DPI Splitter", "Locks native Private DNS with 0ms gaming ping, rotates two free NextDNS accounts every 15 days (600,000 free queries/month), offers 10m/30m/1h Ad-Wall Bypass, and runs local Always-On DPI Splitting without unlocking 3rd-party VPNs.")
             HorizontalDivider(color = LSColors.BorderSubtle)
-            FeatureItemRow(Icons.Rounded.Visibility, LSColors.Violet, "3. Aegis Neural Core (Offline ONNX AI)", "Runs 16 KB-aligned NudeNet v3 offline with 0% idle CPU, multi-cue anatomical fusion, smart landscape fullscreen exit, and 3-hour cooldown locks on Private Window Shield and Escalating Timed App Cooldowns (3 hits -> 5m -> 15m -> 30m).")
+            FeatureItemRow(Icons.Rounded.Visibility, LSColors.Violet, "3. Aegis Neural Core (Offline NudeNet v3 ONNX AI)", "Runs 16 KB-aligned anatomical vision protection offline with 0% idle CPU, smart landscape exit, and 3-hour cooldown locks on Private Window Shield and Escalating Timed App Cooldowns (3 explicit strikes pause an app for 5m, 15m, then 30m).")
             HorizontalDivider(color = LSColors.BorderSubtle)
-            FeatureItemRow(Icons.Rounded.GppGood, LSColors.Emerald, "4. Whole-Word Guard, Safe Whitelist & Browser Policy", "Blocks explicit searches and Telegram adult bots without false-triggering academic or medical words, rejects explicit terms in the Safe Whitelist, syncs 100+ native rules to Chrome/Edge/Brave, and disables browser Incognito.")
+            FeatureItemRow(Icons.Rounded.GppGood, LSColors.Emerald, "4. Whole-Word Guard, Safe Whitelist & Browser Policy", "Matches whole words with a loophole-proof Safe Whitelist, blocks Telegram explicit bots and protected FLAG_SECURE media, blocks Opera Private Mode, pushes 100+ native rules to Chrome/Edge/Brave, and disables browser Incognito.")
             HorizontalDivider(color = LSColors.BorderSubtle)
-            FeatureItemRow(Icons.Rounded.CreditCard, LSColors.Emerald, "5. Auto Safe Pay & UPI Launcher", "Automatically pauses Accessibility in the background when you open a trusted payment app and restores it the instant you exit or open split-screen, with zero app suspension needed.")
+            FeatureItemRow(Icons.Rounded.CreditCard, LSColors.Emerald, "5. Auto Safe Pay, Cold-Kill Clean Launch & Floating-Window Guard", "Pauses Accessibility for trusted UPI/banking apps, stays safely paused across NPCI UPI PIN screens and OEM secure keyboards, blocks floating-window / PiP / split-screen abuse, and restores protection immediately when you exit.")
             HorizontalDivider(color = LSColors.BorderSubtle)
-            FeatureItemRow(Icons.Rounded.HourglassBottom, LSColors.Amber, "6. Focus Mode & Ironclad Lock", "Blocks YouTube Shorts across Stock, Morphe, and ReVanced YouTube, blocks Instagram Reels while keeping DMs open (10m-1h cooldown to disable), and pauses selected distraction apps on demand.")
+            FeatureItemRow(Icons.Rounded.HourglassBottom, LSColors.Amber, "6. Focus Mode & Ironclad Focus Lock", "Blocks YouTube Shorts across Stock, Morphe, and ReVanced YouTube, blocks Instagram Reels while keeping DMs open (independent 10m-1h cooldowns to disable), and pauses selected distraction apps on demand.")
             HorizontalDivider(color = LSColors.BorderSubtle)
-            FeatureItemRow(Icons.Rounded.AdminPanelSettings, LSColors.Pink, "7. OS Vaults, DPC Switches & Clock-Safe Exit", "Guards Full VPN, Creative Editors VPN, Multi-User/System Cloner, optional ADB, and DPC kernel switches (Date/Time, Safe Boot, Factory Reset, App Installs) behind cooldowns, plus a clean 24h / 48h / 72h Daytime removal path with zero factory reset.")
+            FeatureItemRow(Icons.Rounded.AdminPanelSettings, LSColors.Pink, "7. Network-Time OS Vaults, DPC & OEM Allowlist Lock", "Verifies real UTC time from the internet to defeat clock-jump + reboot bypasses. Guards Full VPN, Creative Editors VPN, Multi-User/System Cloner, optional ADB, Lock Date & Time (24h-72h Daylight), Safe Mode Boot (12h-48h Daylight), and blocks removal from OEM Phone Manager allowlists.")
             HorizontalDivider(color = LSColors.BorderSubtle)
-            FeatureItemRow(Icons.Rounded.SelfImprovement, LSColors.Cyan, "8. Zen Sanctuary, 5-Game Arcade & 10 Languages", "Fullscreen urge lockout with offline nature audio, 4-4-4 breathing, 5 offline focus games (2048, Snake, Neon Bricks, Memory Pulse, Flappy Pulse), clean-streak tracking, multi-faith reflections, and 10 languages including Arabic & Urdu RTL.")
+            FeatureItemRow(Icons.Rounded.NotificationsActive, LSColors.Cyan, "8. Zero-Backend Daily Feed, Smart Alerts & In-App Updater", "Fetches fresh daily reflections from GitHub with zero servers or tracking, jumps straight to the target card when tapping any cooldown notification, and checks GitHub Releases cleanly inside About.")
+            HorizontalDivider(color = LSColors.BorderSubtle)
+            FeatureItemRow(Icons.Rounded.SelfImprovement, LSColors.Amber, "9. Zen Sanctuary, Polished 5-Game Arcade & 10 Languages", "Fullscreen urge lockout with working all-brand Emergency Call Dialer, offline nature audio, 4-4-4 breathing, 5 upgraded offline mini-games (2048 with Undo, Snake, Neon Bricks, 9-Color Memory Pulse, Flappy Pulse), and 10 languages including Arabic & Urdu RTL.")
         }
 
         SectionTitle("Daily Usage Playbook")
         GlassCard {
-            PlaybookRow("Paying With GPay, PhonePe or Banking Apps", "Select your UPI apps under Vaults -> Auto Safe Pay. Paytm works even with Accessibility ON; for strict apps like GPay, either open them normally or tap the Safe Pay Quick Settings tile for 1-tap Clean Launch.")
+            PlaybookRow("Paying With GPay, PhonePe or Banking Apps", "Add the 6-app LockSight Safe Pay Widget to your Home Screen for silent 1-tap Clean Launch, and make sure no floating window or PiP video is open over your payment app. Paytm works normally even with Accessibility ON.")
             HorizontalDivider(color = LSColors.BorderSubtle)
-            PlaybookRow("Opening Ad-Gated Download Links", "Tap Ad-Wall on Home to choose 10m, 30m, or 1 Hour (or tap the Ad-Wall 15m Quick Tile). Tap again once your download starts to restore ad blocking right away.")
+            PlaybookRow("Opening Ad-Gated Download Links", "Tap Ad-Wall on Home (10m / 30m / 1h), the Quick Controls Widget, or the Quick Settings tile. Tap again once your download starts to restore ad blocking immediately.")
             HorizontalDivider(color = LSColors.BorderSubtle)
             PlaybookRow("Using CapCut or Creative Video Editors", "Tap Unlock VPN for Creative Editors on the Vaults tab, finish your edit, then tap Relock VPN & Restore All Browsers.")
             HorizontalDivider(color = LSColors.BorderSubtle)
-            PlaybookRow("Handling a Strong Urge or Removing LockSight", "Open Zen Sanctuary for 5-15 minutes or launch the Zen Focus Arcade. If you ever genuinely need to uninstall LockSight, start your 24h-72h Daytime removal timer on the Vaults tab (no PC or factory reset needed).")
+            PlaybookRow("Removing LockSight Later (Zero Factory Reset)", "Signed Android release builds use LockSight's built-in Remove Device Owner card under Vaults. Start your 24h-72h network-time verified countdown and confirm during Daylight (7 AM - 6 PM) to clear every lock cleanly.")
         }
 
         Spacer(Modifier.height(12.dp))
@@ -475,7 +533,7 @@ fun AboutScreen(
     val deviceName = remember { "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}" }
     val androidVer = remember { "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})" }
     val appVer = remember {
-        try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "1.4.0" } catch (_: Exception) { "1.4.0" }
+        try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "1.5.0" } catch (_: Exception) { "1.5.0" }
     }
 
     Column(
@@ -558,7 +616,7 @@ fun AboutScreen(
                 onToast("System info copied to clipboard.")
             }
             HorizontalDivider(color = LSColors.BorderSubtle)
-            AboutLinkRow(Icons.Rounded.Gavel, LSColors.Violet, "GNU AGPL-3.0 License & Credits") { showLicenseDialog = true }
+            AboutLinkRow(Icons.Rounded.Gavel, LSColors.Violet, "GNU AGPL-3.0 License & Third-Party Notices") { showLicenseDialog = true }
         }
 
         if (state.devDiagUnlocked) {
@@ -630,19 +688,20 @@ fun AboutScreen(
         AlertDialog(
             onDismissRequest = { showLicenseDialog = false },
             containerColor = LSColors.SurfaceElevated,
-            title = { Text("GNU AGPL-3.0 License", color = LSColors.TextPrimary, fontWeight = FontWeight.Bold) },
+            title = { Text("GNU AGPL-3.0 & Notices", color = LSColors.TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
                     "Copyright © 2026 Mohammed Irfan (Techie-irfu).\n\n" +
                             "LockSight is free, open-source software licensed under GNU AGPL-3.0.\n\n" +
                             "• Offline vision powered by NudeNet v3 (320n.onnx - AGPL-3.0) and Microsoft ONNX Runtime (MIT).\n" +
-                            "• Shizuku API (Apache-2.0) used for optional on-device setup.",
+                            "• Optional on-device setup powered by Shizuku API (Apache-2.0, compatible with AGPL-3.0).\n" +
+                            "• See THIRD_PARTY_NOTICES.md in the repository for full attributions.",
                     color = LSColors.TextSecondary,
                     fontSize = 13.sp
                 )
             },
             confirmButton = { TextButton(onClick = { showLicenseDialog = false }) { Text("Close") } },
-            dismissButton = { TextButton(onClick = { onOpenUrl("https://github.com/Techie-irfu/LockSight/blob/main/LICENSE") }) { Text("View License", color = LSColors.Cyan) } }
+            dismissButton = { TextButton(onClick = { onOpenUrl("https://github.com/Techie-irfu/LockSight/blob/main/THIRD_PARTY_NOTICES.md") }) { Text("View Notices", color = LSColors.Cyan) } }
         )
     }
 }

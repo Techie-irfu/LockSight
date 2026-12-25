@@ -102,8 +102,10 @@ data class LockSightUiState(
     val isDpiActive: Boolean = false,
     val isCreativeVpnActive: Boolean = false,
 
-    // Vaults & Timers
+    // Vaults, Network Time & Timers
     val isDaylight: Boolean = true,
+    val networkTimeVerified: Boolean = false,
+    val clockTampered: Boolean = false,
     val vpnReadyRemMs: Long = 0L,
     val vpnReadyNow: Boolean = false,
     val vpnActiveRemMin: Long = 0L,
@@ -131,13 +133,15 @@ data class LockSightUiState(
     val ironcladRemMs: Long = 0L,
     val hasActiveToggleCooldown: Boolean = false,
 
-    // Zen, Streak, Faith & Language
+    // Zen, Streak, Faith, Daily Push & Language
     val cleanDays: Long = 0L,
     val cleanHours: Long = 0L,
     val cleanMins: Long = 0L,
     val selectedFaith: String = "Universal",
     val selectedLangCode: String = "system",
+    val dailyPushEnabled: Boolean = true,
     val todayCompletedHabits: Set<String> = emptySet(),
+    val allReminders: List<SpiritualReminder> = emptyList(),
 
     // Dev Logger (Rotation-safe)
     val devDiagUnlocked: Boolean = false,
@@ -145,11 +149,13 @@ data class LockSightUiState(
     val devDiagRemSec: Int = 0,
     val devDiagLines: Int = 0,
 
-    // Modals & Progress
+    // Modals, Shizuku & User 999 Cleaner
     val updateDialog: UpdateDialogData? = null,
     val checkingUpdates: Boolean = false,
     val shizukuStatusText: String = "",
-    val shizukuBusy: Boolean = false
+    val shizukuBusy: Boolean = false,
+    val shizukuExtraUsersDetected: String? = null,
+    val shizukuCleaningUsers: Boolean = false
 )
 
 class LockSightViewModel(application: Application) : AndroidViewModel(application) {
@@ -270,6 +276,7 @@ class LockSightViewModel(application: Application) : AndroidViewModel(applicatio
             _state.update { it.copy(subScreen = SubScreen.ONBOARDING, onboardingStartStep = 0) }
         }
         refreshState()
+        syncNetworkTime()
         startSmartTicker()
     }
 
@@ -291,6 +298,20 @@ class LockSightViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
         }
+    }
+
+    fun syncNetworkTime(onDone: ((Boolean) -> Unit)? = null) {
+        PolicyController.syncTrustedNetworkTimeAsync(getApplication()) { ok ->
+            refreshState()
+            onDone?.invoke(ok)
+        }
+    }
+
+    fun setDailyPushEnabled(enable: Boolean) {
+        val ctx = getApplication<Application>()
+        PolicyController.prefs(ctx).edit().putBoolean("daily_push_enabled", enable).commit()
+        if (enable) DailyFeedWorker.scheduleDailyFeed(ctx)
+        refreshState()
     }
 
     fun selectTab(tab: MainTab) {
@@ -354,7 +375,6 @@ class LockSightViewModel(application: Application) : AndroidViewModel(applicatio
         _state.update { it.copy(showSafePayOverlay = false) }
     }
 
-    /** Handles both Android Back Gesture and the Top-Left Back Arrow cleanly. */
     fun handleBackPress(): Boolean {
         val s = _state.value
         if (s.showSafePayOverlay) {
@@ -406,7 +426,7 @@ class LockSightViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openLocalWhatsNewDialog() {
         val ctx = getApplication<Application>()
-        val ver = try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "1.4.0" } catch (_: Exception) { "1.4.0" }
+        val ver = try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "1.5.0" } catch (_: Exception) { "1.5.0" }
         _state.update {
             it.copy(
                 updateDialog = UpdateDialogData(
@@ -414,18 +434,18 @@ class LockSightViewModel(application: Application) : AndroidViewModel(applicatio
                     latestVersion = ver,
                     isNewer = false,
                     highlights = listOf(
-                        "Brand-new Jetpack Compose + Material 3 4-tab design (Home, Shield, Vaults, Zen).",
-                        "No-Account-Removal Device Owner activation via PC or on-device Shizuku.",
-                        "Auto Safe Pay with 1-tap Clean Launch from Quick Settings and Vaults.",
-                        "Focus Mode & Ironclad Lock with YouTube Shorts (all variants) & smart Instagram Reels blocking.",
-                        "Advanced OS Vault (DPC) switches with cooldown locks plus clock-safe 24h / 48h / 72h removal.",
-                        "Zen Focus Arcade (5 offline games) and 10 interface languages."
+                        "Home Screen Widgets: 1-tap individual Safe Pay UPI launcher (zero UI flash) + Quick Controls widget.",
+                        "1-Tap Hidden User 999 Cleaner built into Shizuku activation & Setup-LockSight.bat (fixes iQOO/Vivo/OnePlus leftover clone profiles).",
+                        "Zero-Backend Daily Push Notifications synced automatically from GitHub daily_feed.json.",
+                        "Free Internet Network Time Guard blocks manual clock-forwarding + reboot bypasses on long cooldowns.",
+                        "Hardened DPC Vault: Lock Date & Time now uses 24h / 48h / 72h Daylight cooldowns, and Safe Mode Boot uses 12h / 24h / 48h Daylight cooldowns.",
+                        "Upgraded Zen Focus Arcade with richer visuals, smoother gameplay, and combo feedback."
                     ),
                     fixes = listOf(
-                        "Calibrated Aegis Neural Core from real spatial traces (fixed Liver/Bird false positives and oral/closeup misses).",
-                        "Whole-word keyword matching + loophole-proof Safe Whitelist plus duplicate blocklist detection.",
-                        "Fixed Instagram comment false back-presses, auto-rotation resets, and Opera Private / Telegram FLAG_SECURE blind spots.",
-                        "Added escalating timed app suspension (3 explicit strikes -> 5m -> 15m -> 30m) and Accessibility Watchdog alerts."
+                        "Fixed GPay UPI PIN screen Accessibility flicker by whitelisting NPCI PIN pads, OEM secure keyboards, and launcherless payment overlays.",
+                        "Fixed Emergency Call Dialer inside Zen Sanctuary Lockout across all Android brands.",
+                        "Fixed BGMI showing inside Banking/Safe Pay pickers and fixed squished in-app LockSight logo.",
+                        "Added browser-tab favicon on GitHub Pages and THIRD_PARTY_NOTICES.md for AGPL-3.0 / Apache-2.0 clarity."
                     ),
                     htmlUrl = "https://github.com/Techie-irfu/LockSight/releases/latest",
                     directApkUrl = "https://github.com/Techie-irfu/LockSight/releases/latest"
@@ -442,7 +462,7 @@ class LockSightViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch(Dispatchers.IO) {
             val ctx = getApplication<Application>()
             try {
-                val installedVer = ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "1.4.0"
+                val installedVer = ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "1.5.0"
                 val defaultUrl = "https://github.com/Techie-irfu/LockSight/releases/latest"
                 var latestTag = ""
                 var rawBody = ""
@@ -566,13 +586,58 @@ class LockSightViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun runShizukuActivation(onDone: (String) -> Unit) {
-        if (_state.value.shizukuBusy) return
-        _state.update { it.copy(shizukuBusy = true, shizukuStatusText = "Starting Shizuku activation...") }
+        if (_state.value.shizukuBusy || _state.value.shizukuCleaningUsers) return
+        _state.update {
+            it.copy(
+                shizukuBusy = true,
+                shizukuExtraUsersDetected = null,
+                shizukuStatusText = "Checking device users & starting Shizuku activation..."
+            )
+        }
         ShizukuHelper.runFullShizukuActivationAsync(
             ctx = getApplication(),
             onLog = { msg -> _state.update { it.copy(shizukuStatusText = msg) } },
             onComplete = { _, resultMsg ->
-                _state.update { it.copy(shizukuBusy = false, shizukuStatusText = resultMsg) }
+                if (resultMsg.startsWith("EXTRA_USERS:")) {
+                    val found = resultMsg.removePrefix("EXTRA_USERS:")
+                    val friendly = "Hidden clone profile detected ($found). Tap 'Remove Hidden User 999' below, then tap Activate again."
+                    _state.update {
+                        it.copy(
+                            shizukuBusy = false,
+                            shizukuExtraUsersDetected = found,
+                            shizukuStatusText = friendly
+                        )
+                    }
+                    refreshState()
+                    onDone(friendly)
+                } else {
+                    _state.update {
+                        it.copy(
+                            shizukuBusy = false,
+                            shizukuExtraUsersDetected = null,
+                            shizukuStatusText = resultMsg
+                        )
+                    }
+                    refreshState()
+                    onDone(resultMsg)
+                }
+            }
+        )
+    }
+
+    fun runShizukuRemoveExtraUsers(onDone: (String) -> Unit) {
+        if (_state.value.shizukuCleaningUsers || _state.value.shizukuBusy) return
+        _state.update { it.copy(shizukuCleaningUsers = true, shizukuStatusText = "Scanning for hidden Clone App containers (User 999)...") }
+        ShizukuHelper.removeExtraUsersAsync(
+            onLog = { msg -> _state.update { it.copy(shizukuStatusText = msg) } },
+            onComplete = { ok, resultMsg ->
+                _state.update {
+                    it.copy(
+                        shizukuCleaningUsers = false,
+                        shizukuExtraUsersDetected = if (ok) null else it.shizukuExtraUsersDetected,
+                        shizukuStatusText = resultMsg
+                    )
+                }
                 refreshState()
                 onDone(resultMsg)
             }
@@ -580,9 +645,15 @@ class LockSightViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun refreshState() {
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshStateInternal()
+        }
+    }
+    private fun refreshStateInternal() {
         val ctx = getApplication<Application>()
         val prefs = PolicyController.prefs(ctx)
         val now = System.currentTimeMillis()
+        val trustedNow = PolicyController.getTrustedCurrentTimeMs(ctx)
 
         val isOwner = PolicyController.isDeviceOwner(ctx)
         val isSealed = PolicyController.isSystemSealed(ctx)
@@ -599,11 +670,17 @@ class LockSightViewModel(application: Application) : AndroidViewModel(applicatio
         val pmPower = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
         val isBgUnrestricted = pmPower.isIgnoringBatteryOptimizations(ctx.packageName)
         val hasCustomDns = PolicyController.isCustomDnsSaved(ctx)
+        val hasUsageStats = PolicyController.hasUsageStatsPermission(ctx)
 
-        // 8 Core Layers (ADB Lock is optional in Vaults so users can hit 8/8!)
         val layers = listOf(
-            isOwner, isAccOn, hasNotif, isBgUnrestricted, hasCustomDns,
-            isDnsLocked, isVpnLocked, isUninstall
+            isOwner,
+            isAccOn,
+            hasNotif,
+            isBgUnrestricted,
+            hasUsageStats,
+            (hasCustomDns && isDnsLocked),
+            isVpnLocked,
+            (isSealed && isUninstall)
         ).count { it }
 
         val bypassUntil = prefs.getLong("gplinks_bypass_until", 0L)
@@ -639,6 +716,10 @@ class LockSightViewModel(application: Application) : AndroidViewModel(applicatio
         val elapsedMs = (now - streakStart).coerceAtLeast(0L)
         val cal = Calendar.getInstance()
         val todayKey = "muhasabah_${cal.get(Calendar.YEAR)}_${cal.get(Calendar.DAY_OF_YEAR)}"
+
+        // Merge Cloud daily_feed.json entries with built-in offline library
+        val cloudItems = PolicyController.getCloudDailyReminders(ctx)
+        val combinedReminders = (cloudItems + offlineReminders).distinctBy { it.title.lowercase() }
 
         _state.update { old ->
             old.copy(
@@ -681,17 +762,19 @@ class LockSightViewModel(application: Application) : AndroidViewModel(applicatio
                 safePayCooldownSec = PolicyController.getSafePayCooldownRemainingSec(ctx),
                 isDpiActive = prefs.getBoolean("dpi_splitter_active", false) || prefs.getBoolean("dpi_active", false),
                 isCreativeVpnActive = prefs.getBoolean("creative_vpn_active", false),
-                isDaylight = PolicyController.isDaylightWindow(),
-                vpnReadyRemMs = (vpnReadyAt - now).coerceAtLeast(0L),
-                vpnReadyNow = vpnReadyAt in 1..now,
+                isDaylight = PolicyController.isDaylightWindow(ctx),
+                networkTimeVerified = PolicyController.hasVerifiedNetworkTimeThisBoot(ctx),
+                clockTampered = PolicyController.isLocalClockTampered(ctx),
+                vpnReadyRemMs = (vpnReadyAt - trustedNow).coerceAtLeast(0L),
+                vpnReadyNow = vpnReadyAt in 1..trustedNow,
                 vpnActiveRemMin = ((vpnActiveUntil - now) / 60000L).coerceAtLeast(0L),
                 vpnCountdownHours = prefs.getInt("full_vpn_countdown_hours", 6),
-                multiReadyRemMs = (multiReadyAt - now).coerceAtLeast(0L),
-                multiReadyNow = multiReadyAt in 1..now,
+                multiReadyRemMs = (multiReadyAt - trustedNow).coerceAtLeast(0L),
+                multiReadyNow = multiReadyAt in 1..trustedNow,
                 multiActiveRemMin = ((multiActiveUntil - now) / 60000L).coerceAtLeast(0L),
                 multiCountdownHours = prefs.getInt("multi_user_countdown_hours", 6),
-                adbReadyRemMs = (adbReadyAt - now).coerceAtLeast(0L),
-                adbReadyNow = adbReadyAt in 1..now,
+                adbReadyRemMs = (adbReadyAt - trustedNow).coerceAtLeast(0L),
+                adbReadyNow = adbReadyAt in 1..trustedNow,
                 adbActiveRemMin = ((adbActiveUntil - now) / 60000L).coerceAtLeast(0L),
                 adbCountdownHours = prefs.getInt("adb_countdown_hours", 6),
                 removeDoPreferredHours = PolicyController.getPreferredRemovalCooldownHours(ctx),
@@ -708,7 +791,9 @@ class LockSightViewModel(application: Application) : AndroidViewModel(applicatio
                 cleanMins = (elapsedMs % (3600 * 1000L)) / 60000L,
                 selectedFaith = prefs.getString("tradition_filter", "Universal") ?: "Universal",
                 selectedLangCode = prefs.getString("app_lang_code", "system") ?: "system",
+                dailyPushEnabled = prefs.getBoolean("daily_push_enabled", true),
                 todayCompletedHabits = prefs.getStringSet(todayKey, emptySet()) ?: emptySet(),
+                allReminders = combinedReminders,
                 devDiagCapturing = NsfwAiScanner.isDiagnosticCaptureActive(),
                 devDiagRemSec = NsfwAiScanner.getDiagnosticRemainingSec(),
                 devDiagLines = NsfwAiScanner.getDiagnosticEntryCount()

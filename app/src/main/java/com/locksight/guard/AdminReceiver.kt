@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 
 class AdminReceiver : DeviceAdminReceiver() {
+
     override fun onEnabled(context: Context, intent: Intent) {
         super.onEnabled(context, intent)
         PolicyController.restoreConsumerDefaults(context)
@@ -25,6 +26,9 @@ class AdminReceiver : DeviceAdminReceiver() {
                 PolicyController.enforceAccessibilityService(context)
                 PolicyController.checkAndUnsuspendExpiredStrikeApps(context)
                 PolicyController.checkAndEndIroncladLockdown(context)
+                PolicyController.syncTrustedNetworkTimeAsync(context) {
+                    PolicyController.reschedulePendingCooldownAlarmsAfterBoot(context)
+                }
             }
             PolicyController.ACTION_SAFE_PAY_EXPIRED -> {
                 PolicyController.handleSafePayTimerExpired(context)
@@ -34,6 +38,9 @@ class AdminReceiver : DeviceAdminReceiver() {
             }
             PolicyController.ACTION_SELF_HEAL_ACCESSIBILITY -> {
                 PolicyController.handleSelfHealAccessibility(context)
+            }
+            PolicyController.ACTION_COOLDOWN_ALARM -> {
+                PolicyController.handleCooldownAlarmFired(context, intent)
             }
         }
     }

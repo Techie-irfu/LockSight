@@ -20,7 +20,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -37,12 +37,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -63,6 +63,8 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_OPEN_SAFE_PAY_LAUNCHER = "open_safe_pay_launcher"
+        const val EXTRA_NAV_TAB = "extra_nav_tab"
+        const val EXTRA_NAV_CARD = "extra_nav_card"
     }
 
     private val vm: LockSightViewModel by viewModels()
@@ -95,15 +97,23 @@ class MainActivity : AppCompatActivity() {
         }
 
         requestNotificationPermissionIfNeeded()
-        PolicyController.restoreConsumerDefaults(this)
-        PolicyController.syncSealStateWithDeviceOwner(this)
-        PolicyController.revertToMainDnsIfExpired(this)
-        PolicyController.checkAndRelockFullVpn(this)
-        PolicyController.checkAndRelockAdb(this)
-        PolicyController.checkAndRelockMultiUser(this)
-        PolicyController.checkAndUnsuspendExpiredStrikeApps(this)
-        PolicyController.checkAndEndIroncladLockdown(this)
-        PolicyController.prewarmExcludedAppCachesAsync(this)
+        Thread {
+            try {
+                PolicyController.restoreConsumerDefaults(applicationContext)
+                PolicyController.syncSealStateWithDeviceOwner(applicationContext)
+                PolicyController.revertToMainDnsIfExpired(applicationContext)
+                PolicyController.checkAndRelockFullVpn(applicationContext)
+                PolicyController.checkAndRelockAdb(applicationContext)
+                PolicyController.checkAndRelockMultiUser(applicationContext)
+                PolicyController.checkAndUnsuspendExpiredStrikeApps(applicationContext)
+                PolicyController.checkAndEndIroncladLockdown(applicationContext)
+                PolicyController.prewarmExcludedAppCachesAsync(applicationContext)
+                PolicyController.syncTrustedNetworkTimeAsync(applicationContext)
+                DailyFeedWorker.scheduleDailyFeed(applicationContext)
+                SafePayWidgetProvider.refreshAll(applicationContext)
+                QuickControlsWidgetProvider.refreshAll(applicationContext)
+            } catch (_: Exception) {}
+        }.start()
 
         try { Shizuku.addRequestPermissionResultListener(shizukuPermListener) } catch (_: Exception) {}
 
@@ -146,21 +156,44 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleLaunchIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_OPEN_SAFE_PAY_LAUNCHER, false) == true) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(EXTRA_OPEN_SAFE_PAY_LAUNCHER, false)) {
             intent.removeExtra(EXTRA_OPEN_SAFE_PAY_LAUNCHER)
             vm.openSafePayLauncherOverlay()
+            return
+        }
+        val tabStr = intent.getStringExtra(EXTRA_NAV_TAB)
+        val cardStr = intent.getStringExtra(EXTRA_NAV_CARD)
+        if (!tabStr.isNullOrBlank()) {
+            intent.removeExtra(EXTRA_NAV_TAB)
+            intent.removeExtra(EXTRA_NAV_CARD)
+            val tab = try { MainTab.valueOf(tabStr) } catch (_: Exception) { MainTab.HOME }
+            if (!cardStr.isNullOrBlank()) {
+                vm.navigateToCard(tab, cardStr)
+            } else {
+                vm.selectTab(tab)
+            }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        PolicyController.syncSealStateWithDeviceOwner(this)
-        PolicyController.revertToMainDnsIfExpired(this)
-        PolicyController.checkAndRestoreSafePayIfExpired(this)
-        PolicyController.handleSelfHealAccessibility(this)
-        PolicyController.checkAndRelockMultiUser(this)
-        PolicyController.checkAndUnsuspendExpiredStrikeApps(this)
-        PolicyController.checkAndEndIroncladLockdown(this)
+        Thread {
+            try {
+                PolicyController.syncSealStateWithDeviceOwner(applicationContext)
+                PolicyController.revertToMainDnsIfExpired(applicationContext)
+                PolicyController.checkAndRestoreSafePayIfExpired(applicationContext)
+                PolicyController.handleSelfHealAccessibility(applicationContext)
+                PolicyController.checkAndRelockMultiUser(applicationContext)
+                PolicyController.checkAndUnsuspendExpiredStrikeApps(applicationContext)
+                PolicyController.checkAndEndIroncladLockdown(applicationContext)
+                if (!PolicyController.hasVerifiedNetworkTimeThisBoot(applicationContext)) {
+                    PolicyController.syncTrustedNetworkTimeAsync(applicationContext) { vm.refreshState() }
+                }
+                SafePayWidgetProvider.refreshAll(applicationContext)
+                QuickControlsWidgetProvider.refreshAll(applicationContext)
+            } catch (_: Exception) {}
+        }.start()
         vm.refreshState()
     }
 
@@ -198,6 +231,7 @@ class MainActivity : AppCompatActivity() {
             "Local SNI packet splitter is running with 0ms ping loss. NextDNS stays enforced.",
             1007
         )
+        try { QuickControlsWidgetProvider.refreshAll(this) } catch (_: Exception) {}
         showToast("Local Packet Fragmentation enabled.")
         vm.refreshState()
     }
@@ -215,6 +249,7 @@ class MainActivity : AppCompatActivity() {
             "Local SNI packet splitter has been turned off.",
             1007
         )
+        try { QuickControlsWidgetProvider.refreshAll(this) } catch (_: Exception) {}
         showToast("Local Packet Fragmentation stopped.")
         vm.refreshState()
     }
@@ -259,7 +294,6 @@ private fun LockSightRootApp(
     var showLanguageDialog by remember { mutableStateOf(false) }
     var appPickerRequest by remember { mutableStateOf<AppPickerRequest?>(null) }
 
-    // Native Android Back Gesture handler across all tabs, sub-screens, Arcade games & overlays
     val shouldInterceptBack = state.showSafePayOverlay ||
             state.subScreen != SubScreen.NONE ||
             state.currentTab != MainTab.HOME
@@ -402,7 +436,6 @@ private fun LockSightRootApp(
             onFeatures = { showMenuDialog = false; vm.openSubScreen(SubScreen.FEATURES) },
             onFaith = { showMenuDialog = false; showFaithDialog = true },
             onLanguage = { showMenuDialog = false; showLanguageDialog = true },
-            // Jumps straight to Step 1 (Activate Enterprise Shield) instead of Welcome!
             onOnboarding = { showMenuDialog = false; vm.openOnboardingAtStep(1) },
             onAbout = { showMenuDialog = false; vm.openSubScreen(SubScreen.ABOUT) }
         )
@@ -504,8 +537,8 @@ private fun LockSightTopBar(
                 modifier = Modifier.weight(1f)
             )
         } else {
-            LockSightLogoBadge(modifier = Modifier.size(40.dp))
-            Spacer(Modifier.width(12.dp))
+            LockSightLogoBadge(modifier = Modifier.size(44.dp))
+            Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = stringResource(R.string.app_name),
@@ -536,30 +569,20 @@ private fun LockSightTopBar(
     }
 }
 
+/** Borderless, crisp, slightly scaled LockSight shield emblem matching home-screen proportions. */
 @Composable
 fun LockSightLogoBadge(modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val path = Path().apply {
-            moveTo(w * 0.5f, h * 0.06f)
-            lineTo(w * 0.90f, h * 0.22f)
-            lineTo(w * 0.90f, h * 0.54f)
-            quadraticTo(w * 0.90f, h * 0.84f, w * 0.5f, h * 0.96f)
-            quadraticTo(w * 0.10f, h * 0.84f, w * 0.10f, h * 0.54f)
-            lineTo(w * 0.10f, h * 0.22f)
-            close()
-        }
-        drawPath(path, color = LSColors.Cyan)
-        drawOval(
-            color = LSColors.BgDark,
-            topLeft = Offset(w * 0.24f, h * 0.36f),
-            size = Size(w * 0.52f, h * 0.28f)
-        )
-        drawCircle(
-            color = LSColors.Emerald,
-            radius = w * 0.11f,
-            center = Offset(w * 0.5f, h * 0.5f)
+    Box(
+        modifier = modifier.clip(RoundedCornerShape(12.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        Image(
+            painter = painterResource(id = R.drawable.ic_locksight_logo),
+            contentDescription = "LockSight Logo",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer(scaleX = 1.24f, scaleY = 1.24f)
         )
     }
 }
@@ -593,13 +616,13 @@ private fun SafePayQuickLauncherDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Pauses Accessibility first, resets any stale cached warning, and automatically restores protection the instant you exit.",
+                    text = "Pauses Accessibility first, resets any stale cached warning, and automatically restores protection the instant you exit. Tip: Add the LockSight Safe Pay Home Screen Widget for zero-popup 1-tap launches!",
                     color = LSColors.TextSecondary,
                     fontSize = 12.5.sp
                 )
                 if (installedApps.isEmpty()) {
                     Text(
-                        text = "No trusted UPI or banking apps selected yet. Tap Configure to choose your payment apps.",
+                        text = "No trusted UPI or banking apps selected yet. Tap Manage Apps to choose your payment apps.",
                         color = LSColors.Amber,
                         fontSize = 13.sp
                     )
@@ -619,12 +642,8 @@ private fun SafePayQuickLauncherDialog(
                 }
             }
         },
-        confirmButton = {
-            TextButton(onClick = onConfigure) { Text("Manage Apps", color = LSColors.Cyan) }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close", color = LSColors.TextSecondary) }
-        }
+        confirmButton = { TextButton(onClick = onConfigure) { Text("Manage Apps", color = LSColors.Cyan) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Close", color = LSColors.TextSecondary) } }
     )
 }
 
@@ -646,11 +665,11 @@ private fun ExecutiveMenuDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 MenuRowItem(Icons.Rounded.VerifiedUser, LSColors.Emerald, "Setup Checklist", "${state.completedLayers}/8 core protection layers verified", onChecklist)
-                MenuRowItem(Icons.Rounded.AutoAwesome, LSColors.Cyan, "Features & Playbook", "Quick tiles, protection layers & daily guide", onFeatures)
+                MenuRowItem(Icons.Rounded.AutoAwesome, LSColors.Cyan, "Features & Playbook", "Widgets, Quick tiles, Vaults & daily guide", onFeatures)
                 MenuRowItem(Icons.Rounded.Favorite, LSColors.Pink, "Faith Personalization", "Active: ${state.selectedFaith}", onFaith)
                 MenuRowItem(Icons.Rounded.Language, LSColors.Amber, "App Language", "Global multi-language support", onLanguage)
                 if (!state.isOwner) {
-                    MenuRowItem(Icons.Rounded.RocketLaunch, LSColors.Blue, "Activate Shield (Shizuku / PC)", "Grant Device Owner without removing accounts", onOnboarding)
+                    MenuRowItem(Icons.Rounded.RocketLaunch, LSColors.Blue, "Activate Shield (Shizuku / PC)", "Grant Device Owner & clean extra users", onOnboarding)
                 }
                 MenuRowItem(Icons.Rounded.Info, LSColors.Violet, "About & Updates", "Hardware info, What's New & AGPL-3.0", onAbout)
             }
@@ -673,9 +692,7 @@ private fun MenuRowItem(icon: ImageVector, accent: Color, title: String, subtitl
         Box(
             modifier = Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(accent.copy(alpha = 0.16f)),
             contentAlignment = Alignment.Center
-        ) {
-            Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
-        }
+        ) { Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp)) }
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(title, color = LSColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
@@ -768,7 +785,6 @@ fun LanguagePickerDialog(currentCode: String, onDismiss: () -> Unit, onSelect: (
     )
 }
 
-/** Pins already-selected apps to the top of the list so you never have to hunt alphabetically! */
 @Composable
 private fun MultiSelectAppPickerDialog(request: AppPickerRequest, onDismiss: () -> Unit) {
     var selected by remember(request) { mutableStateOf(request.preSelected) }

@@ -7,6 +7,7 @@ import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.os.UserManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -50,7 +51,9 @@ private data class DpcOption(
     val restriction: String,
     val title: String,
     val subtitle: String,
-    val confirmMsg: String
+    val confirmMsg: String,
+    val offDesc: String,
+    val offDurations: List<Pair<Int, String>>
 )
 
 @Composable
@@ -74,8 +77,7 @@ fun VaultsTab(
     var selectedIroncladMin by remember { mutableStateOf(30) }
     var dpcExpanded by remember { mutableStateOf(false) }
 
-    // Protected toggle dialogs (only shown when user taps a protected switch)
-    var focusCooldownTarget by remember { mutableStateOf<String?>(null) } // "yt" or "ig"
+    var focusCooldownTarget by remember { mutableStateOf<String?>(null) }
     var pendingDpcEnable by remember { mutableStateOf<DpcOption?>(null) }
     var pendingDpcDisable by remember { mutableStateOf<DpcOption?>(null) }
 
@@ -100,6 +102,10 @@ fun VaultsTab(
         }.sortedBy { it.first.lowercase() }
     }
 
+    val widgetPayAppsCount = remember(state.tickCounter / 5L, state.autoSafePayCount) {
+        PolicyController.getSafePayWidgetPackages(ctx).size.coerceAtMost(6)
+    }
+
     val selectedFocusAppNames = remember(state.focusAppsCount, state.tickCounter / 10L) {
         val pm = ctx.packageManager
         PolicyController.getFocusBlockedApps(ctx).mapNotNull { pkg ->
@@ -114,28 +120,36 @@ fun VaultsTab(
     val dpcOptions = remember {
         listOf(
             DpcOption(
-                UserManager.DISALLOW_CONFIG_DATE_TIME,
-                "Lock Date & Time Settings",
-                "Stops moving the phone clock forward to cheat cooldowns",
-                "Android's Date & Time settings will be locked to automatic network time. Turning this off later requires a 1h, 2h, or 3h cooldown."
+                restriction = UserManager.DISALLOW_CONFIG_DATE_TIME,
+                title = "Lock Date & Time Settings",
+                subtitle = "Stops moving the phone clock forward to cheat cooldowns",
+                confirmMsg = "Android's Date & Time settings will stay locked to automatic network time. Turning this off later requires a 24h, 48h, or 72h countdown plus confirmation during Daylight (7 AM - 6 PM).",
+                offDesc = "Protected with the same 24h / 48h / 72h Daylight + Network Time rule as Device Owner removal so nobody can unlock the clock early to skip cooldowns.",
+                offDurations = listOf(1440 to "24h", 2880 to "48h", 4320 to "72h")
             ),
             DpcOption(
-                UserManager.DISALLOW_SAFE_BOOT,
-                "Block Android Safe Mode Boot",
-                "Prevents booting into Safe Mode to bypass Accessibility",
-                "Booting into Android Safe Mode will be disabled. Turning this off later requires a 1h, 2h, or 3h cooldown."
+                restriction = UserManager.DISALLOW_SAFE_BOOT,
+                title = "Block Android Safe Mode Boot",
+                subtitle = "Prevents booting into Safe Mode to bypass Accessibility",
+                confirmMsg = "Booting into Android Safe Mode will be disabled. Turning this off later requires a 12h, 24h, or 48h countdown plus confirmation during Daylight (7 AM - 6 PM).",
+                offDesc = "Requires a 12h, 24h, or 48h countdown verified against network time, and can only be confirmed during Daylight (7 AM - 6 PM).",
+                offDurations = listOf(720 to "12h", 1440 to "24h", 2880 to "48h")
             ),
             DpcOption(
-                UserManager.DISALLOW_FACTORY_RESET,
-                "Block Settings Factory Reset",
-                "Prevents impulsive wipes from Android Settings",
-                "Factory Reset from Android Settings will be disabled (hardware recovery remains available for real emergencies). Turning this off requires a 1h-3h cooldown."
+                restriction = UserManager.DISALLOW_FACTORY_RESET,
+                title = "Block Settings Factory Reset",
+                subtitle = "Prevents impulsive wipes from Android Settings",
+                confirmMsg = "Factory Reset from Android Settings will be disabled (hardware recovery remains available for real emergencies). Turning this off requires a 1h-3h cooldown.",
+                offDesc = "To keep kernel restrictions tamper-resistant, turning this off requires a 1h, 2h, or 3h cooldown.",
+                offDurations = listOf(60 to "1 Hour", 120 to "2 Hours", 180 to "3 Hours")
             ),
             DpcOption(
-                UserManager.DISALLOW_INSTALL_APPS,
-                "Strict Block: New App Installs",
-                "Blocks installing new browsers or APKs from Play Store or Files",
-                "Installing new apps from Play Store or APK files will be blocked until you wait out a 1h, 2h, or 3h cooldown."
+                restriction = UserManager.DISALLOW_INSTALL_APPS,
+                title = "Strict Block: New App Installs",
+                subtitle = "Blocks installing new browsers or APKs from Play Store or Files",
+                confirmMsg = "Installing new apps from Play Store or APK files will be blocked until you wait out a 1h, 2h, or 3h cooldown.",
+                offDesc = "To prevent impulsive new browser installs, turning this off requires a 1h, 2h, or 3h cooldown.",
+                offDurations = listOf(60 to "1 Hour", 120 to "2 Hours", 180 to "3 Hours")
             )
         )
     }
@@ -162,9 +176,9 @@ fun VaultsTab(
             ToggleSettingRow(
                 title = "Automatic Background Pause",
                 subtitle = if (state.isAutoSafePayEnabled)
-                    "Enabled: pauses Accessibility when you open a selected payment app and restores it the instant you exit or open split-screen"
+                    "Enabled: pauses Accessibility while a selected payment app & UPI PIN screen are open, and restores it the instant you exit or open split-screen"
                 else
-                    "Disabled: only manual Clean Launch buttons below will pause Accessibility",
+                    "Disabled: only Clean Launch buttons or Home Screen Widgets will pause Accessibility",
                 checked = state.isAutoSafePayEnabled,
                 onCheckedChange = {
                     PolicyController.setAutoSafePayEnabled(ctx, it)
@@ -175,9 +189,7 @@ fun VaultsTab(
 
             if (state.isAutoSafePayEnabled && !state.hasUsageStats) {
                 PrimaryActionButton("Grant Usage Access (Required for Auto Safe Pay)", LSColors.Amber) {
-                    try {
-                        ctx.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    } catch (_: Exception) {}
+                    try { ctx.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) {}
                 }
             }
 
@@ -193,13 +205,30 @@ fun VaultsTab(
                 },
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)
-            ) {
-                Text("Select Trusted Payment Apps (${state.autoSafePayCount})")
-            }
+            ) { Text("Select Trusted Payment Apps (${state.autoSafePayCount})") }
+
+            OutlinedButton(
+                onClick = {
+                    PolicyController.getStrictPaymentAppsFastAsync(ctx) { apps ->
+                        val saved = PolicyController.getSafePayWidgetPackages(ctx)
+                        onOpenAppPicker(AppPickerRequest("Choose Safe Pay Widget Apps (Max 6)", apps, saved) { updated ->
+                            val trimmed = updated.take(6).toSet()
+                            PolicyController.setSafePayWidgetPackages(ctx, trimmed)
+                            onToast(
+                                if (updated.size > 6) "Saved 6 apps for the Safe Pay Home Screen Widget."
+                                else "Updated Safe Pay Widget (${trimmed.size} app(s))."
+                            )
+                            vm.refreshState()
+                        })
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) { Text("Safe Pay Widget Apps ($widgetPayAppsCount/6)", maxLines = 1) }
 
             if (installedTrustedPayApps.isNotEmpty()) {
                 Text(
-                    text = "1-Tap Clean Launch (also available from your Safe Pay Quick Settings tile):",
+                    text = "1-Tap Clean Launch (also available on your Home Screen Widget & Quick Tile):",
                     color = LSColors.TextSecondary,
                     fontSize = 12.sp
                 )
@@ -224,15 +253,13 @@ fun VaultsTab(
                     if (res == "NEEDS_ACCESSIBILITY") {
                         onToast("Turn LockSight ON in Accessibility to restore.")
                         ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    } else {
-                        onToast(res)
-                    }
+                    } else onToast(res)
                     vm.refreshState()
                 }
             }
         }
 
-        // 2. FOCUS MODE & IRONCLAD LOCKDOWN
+        // 2. FOCUS MODE & IRONCLAD LOCKDOWN (INDEPENDENT COOLDOWNS!)
         SectionTitle("Focus & Distraction Control")
         GlassCard(
             modifier = Modifier.onGloballyPositioned { cardOffsets["FOCUS"] = it.positionInParent().y.toInt() },
@@ -252,12 +279,10 @@ fun VaultsTab(
                 checked = state.blockYtShorts,
                 onCheckedChange = { wantOn ->
                     if (wantOn) {
-                        PolicyController.setShortFormBlocker(ctx, true, state.blockIgReels)
+                        PolicyController.setYtShortsBlocked(ctx, true)
                         vm.refreshState()
                         onToast("YouTube Shorts blocking enabled.")
-                    } else {
-                        focusCooldownTarget = "yt"
-                    }
+                    } else focusCooldownTarget = "yt"
                 }
             )
 
@@ -268,12 +293,10 @@ fun VaultsTab(
                 checked = state.blockIgReels,
                 onCheckedChange = { wantOn ->
                     if (wantOn) {
-                        PolicyController.setShortFormBlocker(ctx, state.blockYtShorts, true)
+                        PolicyController.setIgReelsBlocked(ctx, true)
                         vm.refreshState()
                         onToast("Instagram Reels blocking enabled.")
-                    } else {
-                        focusCooldownTarget = "ig"
-                    }
+                    } else focusCooldownTarget = "ig"
                 }
             )
 
@@ -291,9 +314,7 @@ fun VaultsTab(
                 enabled = state.ironcladRemMs == 0L,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)
-            ) {
-                Text("Select Focus-Blocked Apps (${state.focusAppsCount})")
-            }
+            ) { Text("Select Focus-Blocked Apps (${state.focusAppsCount})") }
 
             if (selectedFocusAppNames.isNotEmpty()) {
                 Row(
@@ -306,13 +327,7 @@ fun VaultsTab(
                             color = LSColors.Amber.copy(alpha = 0.14f),
                             border = BorderStroke(1.dp, LSColors.Amber.copy(alpha = 0.35f))
                         ) {
-                            Text(
-                                text = appName,
-                                color = LSColors.Amber,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                            )
+                            Text(appName, color = LSColors.Amber, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
                         }
                     }
                 }
@@ -452,7 +467,7 @@ fun VaultsTab(
         }
 
         // MULTI-USER & SYSTEM CLONER VAULT
-        GlassCard {
+        GlassCard(modifier = Modifier.onGloballyPositioned { cardOffsets["MULTI_USER"] = it.positionInParent().y.toInt() }) {
             val mSub = when {
                 state.multiActiveRemMin > 0L -> "UNLOCKED (${state.multiActiveRemMin}m left • Auto-relocks)"
                 !state.isMultiUserLocked -> "Optional • Currently Unlocked"
@@ -463,7 +478,7 @@ fun VaultsTab(
             }
             CardHeaderRow(Icons.Rounded.Group, LSColors.Pink, "Multi-User & System Cloner Vault", mSub)
             Text(
-                text = "Blocks creating secondary OS spaces while OnePlus Private Safe remains usable. Unlocks for 1 hour in Daylight then auto-relocks.",
+                text = "Blocks creating Guest Mode, Multiple Users, and Private Space while built-in file vaults (Private Safe, Hidden Album, Files Safe Folder) remain usable. Unlocks 1 hour in Daylight then auto-relocks.",
                 color = LSColors.TextSecondary,
                 fontSize = 12.5.sp
             )
@@ -573,7 +588,7 @@ fun VaultsTab(
             }
         }
 
-        // 4. ADVANCED OS VAULT (DPC RESTRICTIONS - ALWAYS VISIBLE, CONFIRM ON, 1H-3H COOLDOWN OFF)
+        // 4. ADVANCED OS VAULT (HARDENED DPC RESTRICTIONS)
         GlassCard(modifier = Modifier.onGloballyPositioned { cardOffsets["DPC"] = it.positionInParent().y.toInt() }) {
             Row(
                 modifier = Modifier.fillMaxWidth().clickable { dpcExpanded = !dpcExpanded },
@@ -584,7 +599,7 @@ fun VaultsTab(
                         Icons.Rounded.AdminPanelSettings,
                         LSColors.Cyan,
                         "Advanced OS Vault (DPC)",
-                        if (state.isOwner) "Kernel switches with confirmation ON & 1h-3h cooldown OFF"
+                        if (state.isOwner) "Kernel switches with Daylight + Network-Time cooldowns"
                         else "Requires Device Owner to toggle OS restrictions"
                     )
                 }
@@ -610,16 +625,20 @@ fun VaultsTab(
             }
         }
 
-        // 5. CLOCK-SAFE REMOVE DEVICE OWNER (24H / 48H / 72H DAYLIGHT)
+        // 5. NETWORK-TIME & CLOCK-SAFE REMOVE DEVICE OWNER (24H / 48H / 72H DAYLIGHT)
         if (state.isOwner) {
             SectionTitle("Device Owner Exit")
-            GlassCard(borderColor = LSColors.Red.copy(alpha = 0.45f)) {
+            GlassCard(
+                modifier = Modifier.onGloballyPositioned { cardOffsets["REMOVE_DO"] = it.positionInParent().y.toInt() },
+                borderColor = LSColors.Red.copy(alpha = 0.45f)
+            ) {
                 val rSub = when {
                     !state.isSealed -> "Setup not sealed yet • Ready to remove anytime"
                     state.removeDoRemMs > 0L -> "Removal Countdown: ${formatDurationHm(state.removeDoRemMs)} left"
+                    state.removeDoReadyNow && !state.networkTimeVerified -> "Rebooted • Connect internet to verify real time"
                     state.removeDoReadyNow && state.isDaylight -> "Countdown complete • Tap below to confirm"
                     state.removeDoReadyNow -> "Countdown done • Waiting for Daylight (7 AM - 6 PM)"
-                    else -> "Protected by clock-safe ${state.removeDoPreferredHours}h Daylight cooldown"
+                    else -> "Protected by network-time ${state.removeDoPreferredHours}h Daylight cooldown"
                 }
                 CardHeaderRow(Icons.Rounded.LockOpen, LSColors.Red, "Remove Device Owner & Uninstall", rSub)
                 Text(
@@ -655,12 +674,20 @@ fun VaultsTab(
                     }
                 }
 
-                PrimaryActionButton(
-                    text = if (state.removeDoReadyNow && !state.isDaylight && state.isSealed) "Waiting for Daylight (7 AM - 6 PM)"
-                    else "Remove Device Owner & Clear All Locks",
-                    containerColor = Color(0xFFDC2626),
-                    enabled = state.canRemoveDoNow
-                ) { showRemoveDoConfirm = true }
+                if (state.removeDoReadyNow && !state.networkTimeVerified && state.isSealed) {
+                    PrimaryActionButton("Verify Internet Time Now", LSColors.Cyan) {
+                        vm.syncNetworkTime { ok ->
+                            onToast(if (ok) "Network time verified!" else "Connect to internet to verify real time.")
+                        }
+                    }
+                } else {
+                    PrimaryActionButton(
+                        text = if (state.removeDoReadyNow && !state.isDaylight && state.isSealed) "Waiting for Daylight (7 AM - 6 PM)"
+                        else "Remove Device Owner & Clear All Locks",
+                        containerColor = Color(0xFFDC2626),
+                        enabled = state.canRemoveDoNow
+                    ) { showRemoveDoConfirm = true }
+                }
             }
         }
 
@@ -676,7 +703,7 @@ fun VaultsTab(
             durationOptionsMinutes = listOf(10 to "10m", 30 to "30m", 60 to "1 Hour"),
             onDismiss = { focusCooldownTarget = null },
             onTurnOffConfirmed = {
-                PolicyController.setShortFormBlocker(ctx, false, state.blockIgReels)
+                PolicyController.setYtShortsBlocked(ctx, false)
                 vm.refreshState()
                 onToast("YouTube Shorts blocking turned off.")
             },
@@ -691,7 +718,7 @@ fun VaultsTab(
             durationOptionsMinutes = listOf(10 to "10m", 30 to "30m", 60 to "1 Hour"),
             onDismiss = { focusCooldownTarget = null },
             onTurnOffConfirmed = {
-                PolicyController.setShortFormBlocker(ctx, state.blockYtShorts, false)
+                PolicyController.setIgReelsBlocked(ctx, false)
                 vm.refreshState()
                 onToast("Instagram Reels blocking turned off.")
             },
@@ -715,13 +742,13 @@ fun VaultsTab(
         )
     }
 
-    // DPC Cooldown OFF Dialog (1h / 2h / 3h)
+    // DPC Cooldown OFF Dialog (24h-72h Daylight for Date/Time, 12h-48h Daylight for Safe Boot, 1h-3h for others)
     pendingDpcDisable?.let { opt ->
         ProtectedToggleCooldownDialog(
             title = opt.title,
-            description = "To keep kernel restrictions tamper-resistant, turning this off requires a 1h, 2h, or 3h cooldown.",
+            description = opt.offDesc,
             cooldownKey = "dpc_${opt.restriction}",
-            durationOptionsMinutes = listOf(60 to "1 Hour", 120 to "2 Hours", 180 to "3 Hours"),
+            durationOptionsMinutes = opt.offDurations,
             onDismiss = { pendingDpcDisable = null },
             onTurnOffConfirmed = {
                 onToast(PolicyController.setDpcRestriction(ctx, opt.restriction, false))
@@ -857,7 +884,7 @@ fun ZenTab(
             GlassCard(borderColor = LSColors.Emerald.copy(alpha = 0.4f)) {
                 CardHeaderRow(Icons.Rounded.SelfImprovement, LSColors.Emerald, "Zen Sanctuary Lockout", "Fullscreen urge lockout + nature audio & box breathing")
                 Text(
-                    text = "When a strong wave hits, lock your phone into a calm sanctuary for a few minutes with guided 4-4-4 breathing, nature soundscapes, and emergency call access only.",
+                    text = "When a strong wave hits, lock your phone into a calm sanctuary for a few minutes with guided 4-4-4 breathing, nature soundscapes, and working emergency call access.",
                     color = LSColors.TextSecondary,
                     fontSize = 13.sp
                 )
@@ -877,7 +904,7 @@ fun ZenTab(
             }
 
             GlassCard(borderColor = LSColors.Cyan.copy(alpha = 0.4f)) {
-                CardHeaderRow(Icons.Rounded.SportsEsports, LSColors.Cyan, "Zen Focus Arcade", "5 offline mini-games to break urges & reset focus")
+                CardHeaderRow(Icons.Rounded.SportsEsports, LSColors.Cyan, "Zen Focus Arcade", "5 polished offline mini-games to break urges & reset focus")
                 Text(
                     text = "Play distraction-free offline arcade games (2048, Snake, Neon Bricks, Memory Pulse, and Flappy Pulse) whenever boredom or stress triggers an urge.",
                     color = LSColors.TextSecondary,
@@ -886,6 +913,18 @@ fun ZenTab(
                 PrimaryActionButton("Open Focus Arcade", LSColors.Blue, icon = Icons.Rounded.SportsEsports) { onOpenArcade() }
             }
         } else {
+            GlassCard(borderColor = LSColors.Cyan.copy(alpha = 0.35f)) {
+                ToggleSettingRow(
+                    title = "Daily Morning Reminder Notifications",
+                    subtitle = "Syncs fresh daily reflections & verses automatically from LockSight's free GitHub feed (zero tracking)",
+                    checked = state.dailyPushEnabled,
+                    onCheckedChange = {
+                        vm.setDailyPushEnabled(it)
+                        onToast(if (it) "Daily morning reminders enabled." else "Daily morning notifications paused.")
+                    }
+                )
+            }
+
             val effectiveFaith = if (state.selectedFaith == "Hidden") "Universal" else state.selectedFaith
             val habits = when (effectiveFaith) {
                 "Islamic" -> listOf(
@@ -932,7 +971,8 @@ fun ZenTab(
                 }
             }
 
-            val displayList = vm.offlineReminders.filter { effectiveFaith == "All" || it.tradition == effectiveFaith }.ifEmpty { vm.offlineReminders }
+            val sourceList = state.allReminders.ifEmpty { vm.offlineReminders }
+            val displayList = sourceList.filter { effectiveFaith == "All" || it.tradition == effectiveFaith }.ifEmpty { sourceList }
             displayList.forEach { item ->
                 GlassCard {
                     Text(item.categoryBadge, color = LSColors.Cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
@@ -1002,7 +1042,7 @@ fun ZenTab(
     activeSanctuaryMin?.let { mins ->
         ZenSanctuaryFullscreenDialog(
             minutes = mins,
-            reminders = vm.offlineReminders,
+            reminders = state.allReminders.ifEmpty { vm.offlineReminders },
             faith = state.selectedFaith,
             onSetLockTask = onSetLockTask,
             onFinish = {
@@ -1022,7 +1062,7 @@ private fun ZenSanctuaryFullscreenDialog(
     onFinish: () -> Unit
 ) {
     val ctx = LocalContext.current
-    val quotes = remember(faith) {
+    val quotes = remember(faith, reminders) {
         reminders.filter { faith == "All" || faith == "Hidden" || it.tradition == faith }.ifEmpty { reminders }
     }
     var quoteIdx by remember { mutableStateOf(Random.nextInt(quotes.size)) }
@@ -1137,7 +1177,12 @@ private fun ZenSanctuaryFullscreenDialog(
             ) { soundMode = (soundMode + 1) % 5 }
             Spacer(Modifier.height(10.dp))
             OutlinedButton(
-                onClick = { try { ctx.startActivity(Intent(Intent.ACTION_DIAL).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (_: Exception) {} },
+                onClick = {
+                    val opened = PolicyController.launchEmergencyDialer(ctx)
+                    if (!opened) {
+                        Toast.makeText(ctx, "No phone dialer found on this device.", Toast.LENGTH_SHORT).show()
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp)
             ) {

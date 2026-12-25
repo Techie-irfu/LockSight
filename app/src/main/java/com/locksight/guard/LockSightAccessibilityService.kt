@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
@@ -13,6 +14,7 @@ import android.view.Display
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
 import java.util.concurrent.Executors
 
@@ -20,11 +22,91 @@ class LockSightAccessibilityService : AccessibilityService() {
 
     companion object {
         @Volatile var activeInstance: LockSightAccessibilityService? = null
+        @Volatile private var lastFloatingWindowDetectedAt: Long = 0L
 
         fun requestSelfDisableForPaymentMode() {
             try {
                 activeInstance?.disableSelf()
             } catch (_: Exception) {}
+        }
+
+        /**
+         * Detects any floating window, Picture-in-Picture (PiP) player, or split-screen app
+         * visible alongside [allowedPkg] so Auto Safe Pay cannot be abused to pause Aegis AI.
+         */
+        fun hasOtherVisibleAppWindow(allowedPkg: String): Boolean {
+            val svc = activeInstance ?: return false
+            val now = System.currentTimeMillis()
+            return try {
+                val winList = svc.windows ?: return false
+                var nonSystemAppWindows = 0
+                val dm = svc.resources.displayMetrics
+
+                for (w in winList) {
+                    val isAppOrOverlay = w.type == AccessibilityWindowInfo.TYPE_APPLICATION ||
+                            w.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER ||
+                            (w.type == AccessibilityWindowInfo.TYPE_SYSTEM && (w.root?.packageName?.toString()?.contains("settings") == true))
+                    if (!isAppOrOverlay) continue
+                    if (w.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER) {
+                        lastFloatingWindowDetectedAt = now
+                        return true
+                    }
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && w.isInPictureInPictureMode) {
+                        lastFloatingWindowDetectedAt = now
+                        return true
+                    }
+
+                    val rootPkg = w.root?.packageName?.toString()
+                    if (rootPkg != null) {
+                        val lower = rootPkg.lowercase()
+                        if (rootPkg == svc.packageName ||
+                            lower == "android" ||
+                            lower == "com.android.systemui" ||
+                            lower.contains("launcher") ||
+                            lower.contains("trebuchet") ||
+                            lower.contains("smartsidebar") ||
+                            lower.contains("edgepanel") ||
+                            lower.contains("inputmethod") ||
+                            lower.contains("keyboard") ||
+                            lower.contains("gboard") ||
+                            lower.contains("npci") ||
+                            lower.contains("biometric") ||
+                            lower.contains("keyguard")
+                        ) continue
+
+                        nonSystemAppWindows++
+                        if (rootPkg != allowedPkg) {
+                            lastFloatingWindowDetectedAt = now
+                            return true
+                        }
+                    } else {
+                        val title = w.title?.toString()?.lowercase() ?: ""
+                        val ignoredTitle = title.contains("system ui") || title.contains("navigation") ||
+                                title.contains("status bar") || title.contains("keyboard") ||
+                                title.contains("sidebar") || title.contains("locksight")
+                        if (!ignoredTitle) {
+                            val bounds = Rect()
+                            w.getBoundsInScreen(bounds)
+                            val isFloatingOrSplit = bounds.width() > 80 && bounds.height() > 80 &&
+                                    (bounds.width() < (dm.widthPixels * 0.92f) || bounds.height() < (dm.heightPixels * 0.80f))
+                            if (isFloatingOrSplit) {
+                                lastFloatingWindowDetectedAt = now
+                                return true
+                            }
+                            nonSystemAppWindows++
+                        }
+                    }
+                }
+
+                if (nonSystemAppWindows >= 2) {
+                    lastFloatingWindowDetectedAt = now
+                    return true
+                }
+                (now - lastFloatingWindowDetectedAt) < 1200L
+            } catch (_: Exception) {
+                false
+            }
         }
 
         val BLOCKED_URL_DOMAINS = listOf(
@@ -160,20 +242,23 @@ class LockSightAccessibilityService : AccessibilityService() {
         lastUserActivityTime = now
         val evType = event.eventType
 
-        // 0. RELIABLE DIRECT-OPEN AUTO SAFE PAY HANDOFF
-        // Checks both event.packageName and rootInActiveWindow so opening GPay/Paytm directly
-        // from the home screen pauses Accessibility reliably (even with floating windows active!)
+        // 0. RELIABLE DIRECT-OPEN AUTO SAFE PAY HANDOFF (STRICTLY BLOCKED IF FLOATING/PIP WINDOW IS OPEN!)
         if (PolicyController.isAutoSafePayPackage(this, pkg)) {
-            if (PolicyController.enterAutoSafePayForPackage(this, pkg)) return
+            if (!hasOtherVisibleAppWindow(pkg)) {
+                if (PolicyController.enterAutoSafePayForPackage(this, pkg)) return
+            } else if (now - lastSettingsToastTime > 2500L) {
+                lastSettingsToastTime = now
+                showSingleToast("LockSight: Close floating, PiP, or split-screen windows to use Safe Pay.")
+            }
         }
-        if (evType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            evType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
-        ) {
+        if (evType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val rootPkgCheck = rootInActiveWindow?.packageName?.toString() ?: ""
             if (rootPkgCheck.isNotEmpty() && rootPkgCheck != pkg &&
                 PolicyController.isAutoSafePayPackage(this, rootPkgCheck)
             ) {
-                if (PolicyController.enterAutoSafePayForPackage(this, rootPkgCheck)) return
+                if (!hasOtherVisibleAppWindow(rootPkgCheck)) {
+                    if (PolicyController.enterAutoSafePayForPackage(this, rootPkgCheck)) return
+                }
             }
         }
 
@@ -197,12 +282,8 @@ class LockSightAccessibilityService : AccessibilityService() {
                 }
             }
 
-            if (evType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && (now - lastSettingsContentTime) < 60L) {
-                return
-            }
-            if (evType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-                lastSettingsContentTime = now
-            }
+            if (evType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && (now - lastSettingsContentTime) < 25L) return
+            if (evType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) lastSettingsContentTime = now
 
             if (isLockSightTamperScreenActive(event)) {
                 triggerSettingsKickback(now)
@@ -211,12 +292,22 @@ class LockSightAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 2. BRAND-AGNOSTIC OEM SECURITY CLICK FALLBACK
-        if (evType == AccessibilityEvent.TYPE_VIEW_CLICKED && isPotentialUnknownOemSystemPkg(pkg)) {
-            if (isClickRemovingLockSightFromOemProtection(event)) {
+        // 2. BRAND-AGNOSTIC OEM SECURITY GUARD (CLICKS + ALLOWLIST REMOVAL SELECTION SCREEN)
+        if (isPotentialUnknownOemSystemPkg(pkg)) {
+            if (evType == AccessibilityEvent.TYPE_VIEW_CLICKED && isClickRemovingLockSightFromOemProtection(event)) {
                 performGlobalAction(GLOBAL_ACTION_BACK)
                 showDebouncedSettingsToast(now, "LockSight: Protected inside OEM Security Allowlist.")
                 return
+            }
+            if ((evType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || evType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) &&
+                (now - lastSettingsContentTime) >= 25L
+            ) {
+                lastSettingsContentTime = now
+                if (isOemAllowlistRemovalSelected(rootInActiveWindow)) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    showDebouncedSettingsToast(now, "LockSight: Protected inside OEM Security Allowlist.")
+                    return
+                }
             }
         }
 
@@ -232,7 +323,7 @@ class LockSightAccessibilityService : AccessibilityService() {
             if (typedText.isNotEmpty() && typedText.length <= 100) {
                 if (shouldCheckKeywordsInApp(activeApp, rootInActiveWindow)) {
                     if (matchesBlockedKeywordOrDomain(typedText)) {
-                        if (now - lastKeywordBackTime > 900L) {
+                        if (now - lastKeywordBackTime > 800L) {
                             lastKeywordBackTime = now
                             performGlobalAction(GLOBAL_ACTION_BACK)
                             showSingleToast("LockSight: Explicit search query blocked.")
@@ -258,8 +349,8 @@ class LockSightAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 4. THROTTLED NODE-TREE CHECKS (Max once every 240ms)
-        if (now - lastTreeCheckTime >= 240L) {
+        // 4. THROTTLED NODE-TREE CHECKS (Max once every 200ms)
+        if (now - lastTreeCheckTime >= 200L) {
             lastTreeCheckTime = now
             val root = rootInActiveWindow
             if (root != null) {
@@ -311,11 +402,28 @@ class LockSightAccessibilityService : AccessibilityService() {
                     }
                 }
 
+                // 4C-2. Opera Private Mode Guard
+                if (pkg.lowercase().contains("opera") &&
+                    PolicyController.isPrivateWindowShieldEnabled(this)
+                ) {
+                    val opTxt = collectNodeTextFast(root, maxNodes = 45, maxDepth = 7)
+                    val isOperaPrivate = opTxt.contains("private mode") ||
+                            opTxt.contains("you're browsing privately") ||
+                            opTxt.contains("private browsing") ||
+                            opTxt.contains("leave private mode")
+                    if (isOperaPrivate && (now - lastSecureBlockTime) > 1500L) {
+                        lastSecureBlockTime = now
+                        performGlobalAction(GLOBAL_ACTION_BACK)
+                        showSingleToast("LockSight: Opera Private Mode is blocked by Private Window Shield.")
+                        return
+                    }
+                }
+
                 // 4D. Browser & Social Search/URL Bar Guard
                 if (shouldCheckKeywordsInApp(pkg, root)) {
                     val isBrowser = isBrowserPackage(pkg)
                     if (checkSearchOrUrlBarForExplicitInput(pkg, root, isBrowser)) {
-                        if (now - lastKeywordBackTime > 900L) {
+                        if (now - lastKeywordBackTime > 800L) {
                             lastKeywordBackTime = now
                             performGlobalAction(GLOBAL_ACTION_BACK)
                             showSingleToast("LockSight: Restricted domain or explicit search blocked.")
@@ -351,9 +459,7 @@ class LockSightAccessibilityService : AccessibilityService() {
         if (BLOCKED_URL_DOMAINS.any { text.contains(it) } ||
             customDomains.any { text.contains(it) } ||
             text.contains("/xxx")
-        ) {
-            return true
-        }
+        ) return true
 
         val safeWords = SAFE_WHITELIST_DEFAULT + PolicyController.getCustomSafeWhitelist(this)
         var sanitized = text
@@ -397,10 +503,6 @@ class LockSightAccessibilityService : AccessibilityService() {
                 cd.contains("comment") || cd.contains("reply")
     }
 
-    /**
-     * Detects YouTube Shorts across ALL variants (Stock YouTube, Morphe, ReVanced, Extended)
-     * AND detects Instagram Reels tab + home-feed Reel scrolling while keeping Instagram DMs & Settings open!
-     */
     private fun isShortFormFeedOpen(pkg: String, root: AccessibilityNodeInfo, isScrolling: Boolean): Boolean {
         val isYt = PolicyController.isYouTubePackage(pkg)
         val isIg = pkg.equals("com.instagram.android", ignoreCase = true)
@@ -428,27 +530,17 @@ class LockSightAccessibilityService : AccessibilityService() {
                     id.contains("reel_player_overlay") ||
                     id.contains("reel_progress_bar") ||
                     id.contains("reel_dyn_remix")
-                ) {
-                    return true
-                }
+                ) return true
                 if (cd == "shorts" && node.isSelected) hasShortsTabSelected = true
                 if (txt == "remix" || cd.contains("remix this short")) hasShortsRemixBtn = true
             }
 
             if (isIg) {
-                // Keep DMs, Chats, Profile & Settings 100% open!
                 if (id.contains("direct_inbox") || id.contains("thread_fragment") ||
                     id.contains("message_composer") || id.contains("profile_header")
-                ) {
-                    isInstagramDmOrSettings = true
-                }
-                if (id.contains("clips_viewer") || id.contains("clips_video_container") || id.contains("clips_swipe")) {
-                    return true
-                }
-                // Detect embedded Reel video card in Home Feed ONLY while actively scrolling past feed
-                if (isScrolling && (id.contains("feed_video") || cd.contains("reel by"))) {
-                    hasIgHomeReelCard = true
-                }
+                ) isInstagramDmOrSettings = true
+                if (id.contains("clips_viewer") || id.contains("clips_video_container") || id.contains("clips_swipe")) return true
+                if (isScrolling && (id.contains("feed_video") || cd.contains("reel by"))) hasIgHomeReelCard = true
             }
 
             if (depth < 9) {
@@ -528,7 +620,7 @@ class LockSightAccessibilityService : AccessibilityService() {
                 lower.startsWith("com.hihonor.")
     }
 
-    private fun collectNodeTextFast(root: AccessibilityNodeInfo?, maxNodes: Int = 120, maxDepth: Int = 12): String {
+    private fun collectNodeTextFast(root: AccessibilityNodeInfo?, maxNodes: Int = 160, maxDepth: Int = 12): String {
         if (root == null) return ""
         val sb = StringBuilder(512)
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
@@ -552,10 +644,22 @@ class LockSightAccessibilityService : AccessibilityService() {
         return sb.toString().lowercase()
     }
 
+    /** Instantly catches OEM Phone Manager Allowlist Edit mode the moment LockSight is checked (defeats 2-finger fast tap!). */
+    private fun isOemAllowlistRemovalSelected(root: AccessibilityNodeInfo?): Boolean {
+        if (root == null) return false
+        val txt = collectNodeTextFast(root, maxNodes = 120)
+        if (txt.contains("add to allowlist") || !txt.contains("locksight")) return false
+        val isRemoveUi = txt.contains("remove from exceptions") ||
+                txt.contains("remove from allowlist") ||
+                (txt.contains("suspicious activity by the following apps") && txt.contains("selected"))
+        if (!isRemoveUi) return false
+        return txt.contains("deselect all") || isLockSightCheckboxCheckedInTree(root)
+    }
+
     private fun isClickOpeningLockSightFromAccessibilityList(event: AccessibilityEvent): Boolean {
         val clickedText = ((event.text?.joinToString(" ") ?: "") + " " + (event.contentDescription ?: "")).lowercase().trim()
         if (!clickedText.contains("locksight")) return false
-        val screenText = collectNodeTextFast(rootInActiveWindow, maxNodes = 80)
+        val screenText = collectNodeTextFast(rootInActiveWindow, maxNodes = 120)
 
         if (screenText.contains("other permissions") ||
             screenText.contains("search among") ||
@@ -582,6 +686,7 @@ class LockSightAccessibilityService : AccessibilityService() {
 
         val root = rootInActiveWindow
         if (root != null) {
+            if (isOemAllowlistRemovalSelected(root)) return true
             val screenText = collectNodeTextFast(root)
             if (isLockSightDetailOrDialogText(screenText)) return true
         }
@@ -592,7 +697,7 @@ class LockSightAccessibilityService : AccessibilityService() {
                 for (w in winList) {
                     val wRoot = w.root ?: continue
                     if (wRoot == root) continue
-                    val wText = collectNodeTextFast(wRoot, maxNodes = 40, maxDepth = 8)
+                    val wText = collectNodeTextFast(wRoot, maxNodes = 50, maxDepth = 8)
                     if (isLockSightDetailOrDialogText(wText)) return true
                 }
             }
@@ -673,7 +778,7 @@ class LockSightAccessibilityService : AccessibilityService() {
 
     private fun isClickRemovingLockSightFromOemProtection(event: AccessibilityEvent): Boolean {
         val root = rootInActiveWindow ?: return false
-        val screenText = collectNodeTextFast(root, maxNodes = 100)
+        val screenText = collectNodeTextFast(root, maxNodes = 120)
         if (screenText.contains("add to allowlist") || !screenText.contains("locksight")) return false
 
         val isProtectionListScreen = screenText.contains("remove from exceptions") ||
@@ -689,7 +794,7 @@ class LockSightAccessibilityService : AccessibilityService() {
         if (clickedText == "select all" || clickedText == "all") return true
 
         if (clickedText.contains("remove from exceptions") || clickedText == "remove") {
-            if (isLockSightCheckboxCheckedInTree(root)) return true
+            if (screenText.contains("deselect all") || isLockSightCheckboxCheckedInTree(root)) return true
         }
         if (clickedText.length <= 45 && clickedText.contains("locksight")) return true
 
@@ -709,7 +814,7 @@ class LockSightAccessibilityService : AccessibilityService() {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        while (queue.isNotEmpty() && visited < 100) {
+        while (queue.isNotEmpty() && visited < 120) {
             val node = queue.removeFirst()
             visited++
             val t = (node.text?.toString() ?: "").lowercase()
@@ -957,7 +1062,7 @@ class LockSightAccessibilityService : AccessibilityService() {
                     ) {
                         consecutiveSecureErrors++
                         val tNow = System.currentTimeMillis()
-                        if (consecutiveSecureErrors >= 2 && (tNow - lastSecureBlockTime) > 2500L) {
+                        if (consecutiveSecureErrors >= 1 && (tNow - lastSecureBlockTime) > 2000L) {
                             consecutiveSecureErrors = 0
                             lastSecureBlockTime = tNow
                             mainHandler.post {

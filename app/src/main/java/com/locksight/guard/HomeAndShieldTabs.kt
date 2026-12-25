@@ -1,5 +1,6 @@
 package com.locksight.guard
 
+import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
@@ -21,6 +22,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -48,6 +51,25 @@ fun HomeTab(
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Clock tamper notice (only appears if user manually shifted their device clock!)
+        if (state.clockTampered) {
+            GlassCard(
+                borderColor = LSColors.Amber.copy(alpha = 0.65f),
+                containerColor = LSColors.Amber.copy(alpha = 0.12f)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Warning, null, tint = LSColors.Amber, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = "Manual clock offset detected. LockSight is using verified internet time for all cooldowns and Daylight checks.",
+                        color = LSColors.TextPrimary,
+                        fontSize = 12.5.sp,
+                        lineHeight = 17.sp
+                    )
+                }
+            }
+        }
+
         // 1. HERO SHIELD STATUS RING (8/8 CORE LAYERS) + STREAK
         val progress = (state.completedLayers / 8f).coerceIn(0f, 1f)
         val ringColor = when {
@@ -218,14 +240,20 @@ fun HomeTab(
                 if (state.isAutoSafePayEnabled && state.hasUsageStats && state.hasWriteSecure) "READY (${state.autoSafePayCount} apps)" else "SETUP NEEDED",
                 state.hasWriteSecure && state.hasUsageStats
             )
+            KeyValueRow(
+                "Network Time Guard",
+                if (state.networkTimeVerified) "VERIFIED (UTC)" else "OFFLINE",
+                state.networkTimeVerified
+            )
             KeyValueRow("DNS Rotation", state.rotationLabel, true)
             KeyValueRow("Live DNS Endpoint", state.liveDnsEndpoint, state.isSealed)
         }
 
-        // 5. COMPACT DAILY REFLECTION CARD
+        // 5. COMPACT DAILY REFLECTION CARD (CLOUD + OFFLINE MERGED)
         if (state.selectedFaith != "Hidden") {
-            val filtered = vm.offlineReminders.filter { state.selectedFaith == "All" || it.tradition == state.selectedFaith }
-                .ifEmpty { vm.offlineReminders }
+            val sourceList = state.allReminders.ifEmpty { vm.offlineReminders }
+            val filtered = sourceList.filter { state.selectedFaith == "All" || it.tradition == state.selectedFaith }
+                .ifEmpty { sourceList }
             val todayIdx = Calendar.getInstance().get(Calendar.DAY_OF_YEAR) % filtered.size
             val today = filtered[todayIdx]
 
@@ -295,13 +323,20 @@ fun ShieldTab(
 
     var ruleInput by remember { mutableStateOf("") }
     var whitelistInput by remember { mutableStateOf("") }
-    var activeCooldownDialog by remember { mutableStateOf<String?>(null) } // "private" or "escalating"
+    var activeCooldownDialog by remember { mutableStateOf<String?>(null) }
+    var aegisCardOffset by remember { mutableStateOf(0) }
 
-    LaunchedEffect(state.pendingScrollTarget) {
-        if (state.pendingScrollTarget == "DNS") {
-            dnsExpanded = true
-            scrollState.animateScrollTo(0)
-            vm.clearScrollTarget()
+    LaunchedEffect(state.pendingScrollTarget, aegisCardOffset) {
+        when (state.pendingScrollTarget) {
+            "DNS" -> {
+                dnsExpanded = true
+                scrollState.animateScrollTo(0)
+                vm.clearScrollTarget()
+            }
+            "AEGIS" -> if (aegisCardOffset > 0) {
+                scrollState.animateScrollTo(aegisCardOffset)
+                vm.clearScrollTarget()
+            }
         }
     }
 
@@ -461,8 +496,8 @@ fun ShieldTab(
             }
         }
 
-        // 3. AEGIS NEURAL CORE (PROTECTED 3H COOLDOWN TOGGLES + LABELED EXCLUSIONS)
-        GlassCard {
+        // 3. AEGIS NEURAL CORE
+        GlassCard(modifier = Modifier.onGloballyPositioned { aegisCardOffset = it.positionInParent().y.toInt() }) {
             CardHeaderRow(
                 icon = Icons.Rounded.Visibility,
                 accent = LSColors.Violet,
@@ -680,9 +715,13 @@ fun ShieldTab(
     }
 }
 
-fun formatToggleStatusSuffix(ctx: android.content.Context, key: String, @Suppress("UNUSED_PARAMETER") tick: Long): String {
+fun formatToggleStatusSuffix(ctx: Context, key: String, @Suppress("UNUSED_PARAMETER") tick: Long): String {
+    val requiresDaylight = PolicyController.requiresDaylightForToggle(key)
+    val isReady = PolicyController.isToggleCooldownReady(ctx, key)
+    val canOff = PolicyController.canTurnOffToggleNow(ctx, key)
     return when {
-        PolicyController.isToggleCooldownReady(ctx, key) -> " • Ready to turn off (tap switch)"
+        canOff -> " • Ready to turn off (tap switch)"
+        isReady && requiresDaylight -> " • Done, waiting for Daylight (7 AM - 6 PM)"
         PolicyController.isToggleCooldownRunning(ctx, key) -> {
             val remSec = PolicyController.getToggleCooldownRemainingMs(ctx, key) / 1000L
             val h = remSec / 3600L
@@ -696,8 +735,9 @@ fun formatToggleStatusSuffix(ctx: android.content.Context, key: String, @Suppres
 }
 
 /**
- * Reusable tamper-resistant cooldown dialog for Aegis (3h), Focus (10m/30m/1h), and DPC (1h/2h/3h) toggles.
- * Keeps cards completely uncluttered until the user taps to disable a protected switch.
+ * Reusable tamper-resistant cooldown dialog for Aegis (3h), Focus (10m/30m/1h),
+ * DPC Date & Time (24h/48h/72h + Daylight + Network Time), DPC Safe Mode (12h/24h/48h + Daylight),
+ * and other DPC switches (1h/2h/3h).
  */
 @Composable
 fun ProtectedToggleCooldownDialog(
@@ -720,8 +760,15 @@ fun ProtectedToggleCooldownDialog(
         }
     }
 
+    val p = remember { PolicyController.prefs(ctx) }
+    val hasTimer = remember(liveTick) { p.getLong("cd_wall_$cooldownKey", 0L) > 0L }
     val isRunning = remember(liveTick) { PolicyController.isToggleCooldownRunning(ctx, cooldownKey) }
     val isReady = remember(liveTick) { PolicyController.isToggleCooldownReady(ctx, cooldownKey) }
+    val canTurnOffNow = remember(liveTick) { PolicyController.canTurnOffToggleNow(ctx, cooldownKey) }
+    val requiresDaylight = remember(cooldownKey) { PolicyController.requiresDaylightForToggle(cooldownKey) }
+    val needsNetTime = remember(liveTick) {
+        hasTimer && !isRunning && !isReady && !PolicyController.hasVerifiedNetworkTimeThisBoot(ctx)
+    }
     val remMs = remember(liveTick) { PolicyController.getToggleCooldownRemainingMs(ctx, cooldownKey) }
 
     AlertDialog(
@@ -733,7 +780,7 @@ fun ProtectedToggleCooldownDialog(
                 Text(description, color = LSColors.TextSecondary, fontSize = 13.sp, lineHeight = 18.sp)
 
                 when {
-                    isReady -> {
+                    canTurnOffNow -> {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = LSColors.Emerald.copy(alpha = 0.14f),
@@ -742,6 +789,36 @@ fun ProtectedToggleCooldownDialog(
                             Text(
                                 text = "Cooldown complete! You can now turn this protection off.",
                                 color = LSColors.Emerald,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+                    isReady && requiresDaylight -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = LSColors.Cyan.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, LSColors.Cyan.copy(alpha = 0.4f))
+                        ) {
+                            Text(
+                                text = "Countdown finished! Waiting for Daylight window (7:00 AM - 6:00 PM) to confirm.",
+                                color = LSColors.Cyan,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+                    needsNetTime -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = LSColors.Amber.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, LSColors.Amber.copy(alpha = 0.4f))
+                        ) {
+                            Text(
+                                text = "Device rebooted during a long cooldown. Connect to internet and tap Sync Network Time to verify.",
+                                color = LSColors.Amber,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.padding(12.dp)
@@ -787,7 +864,7 @@ fun ProtectedToggleCooldownDialog(
         },
         confirmButton = {
             when {
-                isReady -> {
+                canTurnOffNow -> {
                     Button(
                         onClick = {
                             PolicyController.clearToggleCooldown(ctx, cooldownKey)
@@ -797,7 +874,17 @@ fun ProtectedToggleCooldownDialog(
                         colors = ButtonDefaults.buttonColors(containerColor = LSColors.Red)
                     ) { Text("Turn Off Now") }
                 }
-                isRunning -> {
+                needsNetTime -> {
+                    Button(
+                        onClick = {
+                            PolicyController.syncTrustedNetworkTimeAsync(ctx) { ok ->
+                                onChanged(if (ok) "Network time verified!" else "Could not reach time server. Check internet.")
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = LSColors.Cyan)
+                    ) { Text("Sync Time") }
+                }
+                isRunning || (isReady && requiresDaylight) -> {
                     Button(
                         onClick = {
                             val msg = PolicyController.cancelToggleCooldown(ctx, cooldownKey, title)

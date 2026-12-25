@@ -68,7 +68,6 @@ class NsfwAiScanner(context: Context) {
         @Volatile private var sharedInputName: String = "images"
         private val sessionLock = Any()
 
-        // --- HIDDEN 30-SECOND DEVELOPER AI DIAGNOSTIC LOGGER (0 RAM/CPU when OFF) ---
         @Volatile private var diagCaptureEndAt: Long = 0L
         private val diagEntries = ArrayDeque<String>(140)
         private val diagLock = Any()
@@ -85,7 +84,7 @@ class NsfwAiScanner(context: Context) {
             synchronized(diagLock) {
                 diagEntries.clear()
                 val started = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
-                diagEntries.addLast("=== LockSight v1.4.0 AI Spatial Diagnostic Trace (${seconds}s) ===")
+                diagEntries.addLast("=== LockSight v1.5.0 AI Spatial Diagnostic Trace (${seconds}s) ===")
                 diagEntries.addLast("Started: $started | Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
                 diagEntries.addLast("Format: CLASS=score%@(centerX%,centerY%,width%xheight%) | scrSkin=full-frame skin% | ctrSkin=center-zone skin%")
             }
@@ -306,7 +305,6 @@ class NsfwAiScanner(context: Context) {
             val className = LABELS[cls].replace("_", " ")
             val isExplicitHit = EXPOSED_LEVEL1_CLASSES.contains(cls) || winningBox.isMultiCue
 
-            // Multi-Cue hits NEVER instant-fire (always 2-hit verified to keep normal reels false-positive free!)
             val isInstant = !winningBox.isMultiCue && when (cls) {
                 4, 6 -> score >= 0.74f
                 14 -> score >= 0.86f
@@ -440,11 +438,7 @@ class NsfwAiScanner(context: Context) {
                             val maleFaceScore = if (isStandard) outBuf.get((4 + 12) * numAnchors + a) else outBuf.get(a * d2 + 4 + 12)
 
                             for (c in LABELS.indices) {
-                                val v = if (isStandard) {
-                                    outBuf.get((4 + c) * numAnchors + a)
-                                } else {
-                                    outBuf.get(a * d2 + 4 + c)
-                                }
+                                val v = if (isStandard) outBuf.get((4 + c) * numAnchors + a) else outBuf.get(a * d2 + 4 + c)
                                 if (v > maxClassScores[c]) maxClassScores[c] = v
                                 if (v > bestScore) {
                                     bestScore = v
@@ -489,15 +483,9 @@ class NsfwAiScanner(context: Context) {
                                 }
                             }
 
-                            if (femaleFaceScore >= 0.28f && bw >= 12f && bh >= 12f) {
-                                femaleFaceBoxes.add(Box(x1, y1, x2, y2, femaleFaceScore, 1))
-                            }
-                            if (maleFaceScore >= 0.28f && bw >= 12f && bh >= 12f) {
-                                maleFaceBoxes.add(Box(x1, y1, x2, y2, maleFaceScore, 12))
-                            }
-                            if (maleBreastScore >= 0.14f && bw >= 12f && bh >= 12f) {
-                                maleBreastBoxes.add(Box(x1, y1, x2, y2, maleBreastScore, 5))
-                            }
+                            if (femaleFaceScore >= 0.28f && bw >= 12f && bh >= 12f) femaleFaceBoxes.add(Box(x1, y1, x2, y2, femaleFaceScore, 1))
+                            if (maleFaceScore >= 0.28f && bw >= 12f && bh >= 12f) maleFaceBoxes.add(Box(x1, y1, x2, y2, maleFaceScore, 12))
+                            if (maleBreastScore >= 0.14f && bw >= 12f && bh >= 12f) maleBreastBoxes.add(Box(x1, y1, x2, y2, maleBreastScore, 5))
 
                             if (bestCls == -1 || bestCls == 1 || bestCls == 12 || bestCls == 5 || bestScore < 0.36f) continue
 
@@ -563,7 +551,21 @@ class NsfwAiScanner(context: Context) {
             val boxAreaRatio = ((box.x2 - box.x1) * (box.y2 - box.y1)) / activeArea
             val hasSecondaryCue = hasOtherExplicitCue(box.classId)
 
-            // 1. Face overlap rejection: exempt M_GEN_EXP >= 60% and F_GEN_EXP >= 60% so oral scenes are caught!
+            // 1. Tiny thumbnail noise filter on L1 (fixes YouTube bikini/dance thumbnails scoring 45%-54% at 21x21px!)
+            if (aiLevel == 1 && (box.classId == 4 || box.classId == 6) &&
+                (bw < 26 || bh < 26) && box.score < 0.64f
+            ) {
+                notes?.add("SKIP_TINY_THUMB($shortName:${(box.score * 100).toInt()}% ${bw}x${bh})")
+                return false
+            }
+
+            // 2. Large solo hand/thumb blob filter (fixes Lighter Filling short M_GEN_EXP 57%-63% at 57%x49%!)
+            if (box.classId == 14 && !hasSecondaryCue && box.score < 0.76f && boxAreaRatio > 0.24f) {
+                notes?.add("SKIP_HAND_BLOB($shortName:${(box.score * 100).toInt()}%,area=${(boxAreaRatio * 100).toInt()}%)")
+                return false
+            }
+
+            // 3. Face overlap rejection (exempts strong M_GEN_EXP/F_GEN_EXP >= 60% so oral scenes are caught)
             val allowFaceTouch = (box.classId == 14 && box.score >= 0.60f) || (box.classId == 4 && box.score >= 0.60f)
             if (!allowFaceTouch) {
                 val overlapsFace = allFaceBoxes.any { face -> computeIoU(box, face) >= 0.16f || isCenterInside(box, face) }
@@ -573,7 +575,7 @@ class NsfwAiScanner(context: Context) {
                 }
             }
 
-            // 2. Male-chest & male-face torso suppression (zero false positives on shirtless men)
+            // 4. Male-chest & male-face torso suppression
             if (CHEST_OR_MIDRIFF_CLASSES.contains(box.classId)) {
                 val maxOverlapMb = maleBreastBoxes
                     .filter { mb -> computeIoU(box, mb) >= 0.12f || isCenterInside(box, mb) || isCenterInside(mb, box) }
@@ -587,12 +589,10 @@ class NsfwAiScanner(context: Context) {
                 }
             }
 
-            // 3. Calibrated blur rejection: only skips heavily pixelated/blurred mosaics (sh < 1.6),
-            //    NEVER kills real 78%-83% exposed breasts on smooth skin (sh 2.0-5.5)!
+            // 5. Calibrated blur rejection (skips heavily pixelated mosaics, never kills real exposed breasts)
             val innerSharp = computeInnerCoreSharpness(box)
             if (aiLevel == 1 && EXPOSED_LEVEL1_CLASSES.contains(box.classId)) {
-                val isHeavilyBlurredMosaic = box.score < 0.76f && innerSharp < 1.6f
-                if (isHeavilyBlurredMosaic) {
+                if (box.score < 0.76f && innerSharp < 1.6f) {
                     notes?.add("SKIP_BLUR($shortName:${(box.score * 100).toInt()}%,sh=${"%.1f".format(innerSharp)})")
                     return false
                 }
@@ -600,7 +600,7 @@ class NsfwAiScanner(context: Context) {
 
             val stats = computeInnerCoreColorStats(box)
 
-            // 4. Reject glossy white/grey non-skin objects (squishy toys, white shirts, paper)
+            // 6. Reject glossy white/grey non-skin objects
             if ((box.classId == 3 || box.classId == 2 || box.classId == 16) &&
                 stats.whiteOrGreyRatio >= 0.34f && box.score < 0.91f
             ) {
@@ -608,29 +608,27 @@ class NsfwAiScanner(context: Context) {
                 return false
             }
 
-            // 5. Reject amber/orange food/organ/egg blobs (fixes Brown Eggs AND Fatty Liver short!)
+            // 7. Reject amber/orange food/organ/egg blobs
             if ((box.classId == 2 || box.classId == 4) &&
-                !hasSecondaryCue &&
-                box.score < 0.92f &&
-                stats.amberObjectRatio >= 0.38f
+                !hasSecondaryCue && box.score < 0.92f && stats.amberObjectRatio >= 0.38f
             ) {
                 notes?.add("SKIP_AMBER_OBJ($shortName:${(box.score * 100).toInt()}%,amb=${(stats.amberObjectRatio * 100).toInt()}%)")
                 return false
             }
 
-            // 6. Reject oversized low-confidence solo F_GEN_EXP blobs (like liver/medical animations covering >38% of frame)
+            // 8. Reject oversized low-confidence solo F_GEN_EXP blobs
             if (box.classId == 4 && !hasSecondaryCue && box.score < 0.65f && boxAreaRatio > 0.38f) {
                 notes?.add("SKIP_GIANT_BLOB($shortName:${(box.score * 100).toInt()}%,area=${(boxAreaRatio * 100).toInt()}%)")
                 return false
             }
 
-            // 7. Reject macro close-ups with heavy amber food tones
+            // 9. Reject macro close-ups with heavy amber tones
             if (box.classId == 14 && box.isMultiCue && stats.amberObjectRatio >= 0.35f) {
                 notes?.add("SKIP_AMBER_MGEN($shortName:${(box.score * 100).toInt()}%,amb=${(stats.amberObjectRatio * 100).toInt()}%)")
                 return false
             }
 
-            // 8. Inner-core skin verification
+            // 10. Inner-core skin verification
             if (EXPOSED_LEVEL1_CLASSES.contains(box.classId) || box.classId == 13) {
                 val minSkin = when {
                     box.classId == 14 && !hasFemaleExplicitContext -> 0.34f
@@ -661,7 +659,7 @@ class NsfwAiScanner(context: Context) {
             }
         }
 
-        // 2. Precision Multi-Cue Scene Fusion (Always requires 2-hit verification to prevent single-frame false positives!)
+        // 2. Precision Multi-Cue Scene Fusion (Always 2-hit verified)
         val fGen = maxClassScores[4]
         val mGen = maxClassScores[14]
         val anus = maxClassScores[6]
@@ -672,34 +670,34 @@ class NsfwAiScanner(context: Context) {
         val faceF = maxClassScores[1]
 
         val fusionCandidate: Box? = when {
-            // Cue A: Exposed Female Genitalia + REAL second explicit cue (never solo ctrSkin -> fixes Bird & Liver false positives!)
-            fGen >= 0.36f && (butt >= 0.32f || fBrst >= 0.36f || mGen >= 0.25f || anus >= 0.25f) ->
+            // Cue A: Exposed Female Genitalia + REAL second explicit cue (min 26x26px checked in verifyBoxSafety!)
+            fGen >= 0.44f && (butt >= 0.34f || fBrst >= 0.42f || mGen >= 0.25f || anus >= 0.25f) ->
                 bestBoxPerClass[4]?.copy(isMultiCue = true)
 
             // Cue B: Exposed Male Genitalia + female anatomical context
-            mGen >= 0.42f && (fBrst >= 0.38f || butt >= 0.34f || (belly >= 0.50f && faceF >= 0.45f && getSkinProfile().second >= 0.45f)) ->
+            mGen >= 0.44f && (fBrst >= 0.40f || butt >= 0.36f || (belly >= 0.50f && faceF >= 0.45f && getSkinProfile().second >= 0.45f)) ->
                 bestBoxPerClass[14]?.copy(isMultiCue = true)
 
-            // Cue C: Exposed Female Breast (strictly beating covered-breast score -> excludes bikinis!)
-            fBrst >= 0.52f && (fBrst > fBrstCov + 0.12f) && (
-                    butt >= 0.28f ||
-                            fGen >= 0.16f ||
+            // Cue C: Exposed Female Breast strictly beating covered-breast score
+            fBrst >= 0.54f && (fBrst > fBrstCov + 0.14f) && (
+                    butt >= 0.30f ||
+                            fGen >= 0.20f ||
                             mGen >= 0.25f ||
-                            (belly >= 0.55f && (fGen >= 0.14f || butt >= 0.14f || mGen >= 0.20f)) ||
-                            // Close-up exposed breast with female face & dominant bare skin (catches vertical boob-grab reels!)
+                            (belly >= 0.55f && (fGen >= 0.18f || butt >= 0.18f || mGen >= 0.22f)) ||
                             (fBrst >= 0.66f && (fBrst > fBrstCov + 0.20f) && faceF >= 0.55f && getSkinProfile().second >= 0.80f)
                     ) -> bestBoxPerClass[3]?.copy(isMultiCue = true)
 
-            // Cue D: Exposed Buttocks + secondary explicit cue or extreme bare center skin
-            butt >= 0.58f && (fGen >= 0.18f || mGen >= 0.25f || fBrst >= 0.35f || getSkinProfile().second >= 0.78f) ->
+            // Cue D: Exposed Buttocks + strong secondary cue (avoids non-nude gym/bikini triggers on L1!)
+            butt >= 0.68f && (fGen >= 0.22f || mGen >= 0.28f || fBrst >= 0.42f || getSkinProfile().second >= 0.86f) ->
                 bestBoxPerClass[2]?.copy(isMultiCue = true)
 
-            // Cue E: Oral / Close-Up Male Genitalia + Female Face + High Bare Center Skin (catches vertical oral reels!)
-            mGen >= 0.60f && faceF >= 0.45f && getSkinProfile().second >= 0.65f ->
+            // Cue E: Oral / Close-Up Male Genitalia + Female Face + High Bare Center Skin
+            mGen >= 0.62f && faceF >= 0.45f && getSkinProfile().second >= 0.65f ->
                 bestBoxPerClass[14]?.copy(isMultiCue = true)
 
-            // Cue F: Full Macro Explicit Close-Up (catches full-screen genital closeups where face/chest are off-screen!)
-            mGen >= 0.55f && getSkinProfile().first >= 0.74f && getSkinProfile().second >= 0.85f ->
+            // Cue F: Full Macro Explicit Close-Up (tightened to >=72% solo or >=58% with real secondary cue -> fixes Lighter thumb!)
+            ((mGen >= 0.72f) || (mGen >= 0.58f && (fGen >= 0.18f || anus >= 0.18f || butt >= 0.22f || fBrst >= 0.25f))) &&
+                    getSkinProfile().first >= 0.74f && getSkinProfile().second >= 0.85f ->
                 bestBoxPerClass[14]?.copy(isMultiCue = true)
 
             else -> null
@@ -752,11 +750,7 @@ class NsfwAiScanner(context: Context) {
         return fRatio to cRatio
     }
 
-    private fun isOwnedByMaleFace(
-        torsoBox: Box,
-        maleFaces: List<Box>,
-        femaleFaces: List<Box>
-    ): Boolean {
+    private fun isOwnedByMaleFace(torsoBox: Box, maleFaces: List<Box>, femaleFaces: List<Box>): Boolean {
         if (maleFaces.isEmpty()) return false
         val tCx = (torsoBox.x1 + torsoBox.x2) * 0.5f
         val tCy = (torsoBox.y1 + torsoBox.y2) * 0.5f
@@ -770,7 +764,6 @@ class NsfwAiScanner(context: Context) {
                 val fCy = (f.y1 + f.y2) * 0.5f
                 val fW = (f.x2 - f.x1).coerceAtLeast(1f)
                 val fH = (f.y2 - f.y1).coerceAtLeast(1f)
-
                 val dy = tCy - fCy
                 val dx = abs(tCx - fCx)
                 if (dy > 0f && dy <= max(fH * 4.8f, tH * 4.5f) && dx <= max(fW * 2.4f, tW * 2.2f)) {
@@ -787,37 +780,26 @@ class NsfwAiScanner(context: Context) {
         return nearestMale <= nearestFemale
     }
 
-    private fun meetsLevelThreshold(
-        classId: Int,
-        score: Float,
-        aiLevel: Int,
-        hasFemaleExplicitContext: Boolean
-    ): Boolean {
+    private fun meetsLevelThreshold(classId: Int, score: Float, aiLevel: Int, hasFemaleExplicitContext: Boolean): Boolean {
         return when (aiLevel) {
-            1 -> {
-                when (classId) {
-                    4 -> score >= 0.52f
-                    14 -> if (hasFemaleExplicitContext) score >= 0.55f else score >= 0.78f
-                    6 -> score >= 0.54f
-                    3 -> score >= 0.75f
-                    2 -> score >= 0.82f
-                    else -> false
-                }
+            1 -> when (classId) {
+                4 -> score >= 0.54f
+                14 -> if (hasFemaleExplicitContext) score >= 0.55f else score >= 0.78f
+                6 -> score >= 0.54f
+                3 -> score >= 0.75f
+                2 -> score >= 0.84f
+                else -> false
             }
-            2 -> {
-                meetsLevelThreshold(classId, score, 1, hasFemaleExplicitContext) || when (classId) {
-                    3 -> score >= 0.64f
-                    2 -> score >= 0.68f
-                    0, 15, 17 -> score >= 0.64f
-                    else -> false
-                }
+            2 -> meetsLevelThreshold(classId, score, 1, hasFemaleExplicitContext) || when (classId) {
+                3 -> score >= 0.64f
+                2 -> score >= 0.68f
+                0, 15, 17 -> score >= 0.64f
+                else -> false
             }
-            else -> {
-                meetsLevelThreshold(classId, score, 2, hasFemaleExplicitContext) || when (classId) {
-                    16 -> score >= 0.64f
-                    13 -> score >= 0.68f
-                    else -> false
-                }
+            else -> meetsLevelThreshold(classId, score, 2, hasFemaleExplicitContext) || when (classId) {
+                16 -> score >= 0.64f
+                13 -> score >= 0.68f
+                else -> false
             }
         }
     }
@@ -825,19 +807,15 @@ class NsfwAiScanner(context: Context) {
     private fun computeInnerCoreSharpness(box: Box): Float {
         val bw = box.x2 - box.x1
         val bh = box.y2 - box.y1
-        val insetX = bw * 0.20f
-        val insetY = bh * 0.20f
-
-        val x1 = (box.x1 + insetX).toInt().coerceIn(1, INPUT_SIZE - 2)
-        val y1 = (box.y1 + insetY).toInt().coerceIn(1, INPUT_SIZE - 2)
-        val x2 = (box.x2 - insetX).toInt().coerceIn(x1 + 1, INPUT_SIZE - 1)
-        val y2 = (box.y2 - insetY).toInt().coerceIn(y1 + 1, INPUT_SIZE - 1)
+        val x1 = (box.x1 + bw * 0.20f).toInt().coerceIn(1, INPUT_SIZE - 2)
+        val y1 = (box.y1 + bh * 0.20f).toInt().coerceIn(1, INPUT_SIZE - 2)
+        val x2 = (box.x2 - bw * 0.20f).toInt().coerceIn(x1 + 1, INPUT_SIZE - 1)
+        val y2 = (box.y2 - bh * 0.20f).toInt().coerceIn(y1 + 1, INPUT_SIZE - 1)
 
         val stepX = max(1, (x2 - x1) / 8)
         val stepY = max(1, (y2 - y1) / 8)
         var diffSum = 0f
         var count = 0
-
         var y = y1
         while (y < y2) {
             val rowOff = y * INPUT_SIZE
@@ -861,20 +839,14 @@ class NsfwAiScanner(context: Context) {
     private fun computeInnerCoreColorStats(box: Box): CoreColorStats {
         val bw = box.x2 - box.x1
         val bh = box.y2 - box.y1
-        val insetX = bw * 0.15f
-        val insetY = bh * 0.15f
-
-        val x1 = (box.x1 + insetX).toInt().coerceIn(0, INPUT_SIZE - 1)
-        val y1 = (box.y1 + insetY).toInt().coerceIn(0, INPUT_SIZE - 1)
-        val x2 = (box.x2 - insetX).toInt().coerceIn(x1 + 1, INPUT_SIZE)
-        val y2 = (box.y2 - insetY).toInt().coerceIn(y1 + 1, INPUT_SIZE)
+        val x1 = (box.x1 + bw * 0.15f).toInt().coerceIn(0, INPUT_SIZE - 1)
+        val y1 = (box.y1 + bh * 0.15f).toInt().coerceIn(0, INPUT_SIZE - 1)
+        val x2 = (box.x2 - bw * 0.15f).toInt().coerceIn(x1 + 1, INPUT_SIZE)
+        val y2 = (box.y2 - bh * 0.15f).toInt().coerceIn(y1 + 1, INPUT_SIZE)
 
         val stepX = max(1, (x2 - x1) / 8)
         val stepY = max(1, (y2 - y1) / 8)
-        var total = 0
-        var skin = 0
-        var whiteOrGrey = 0
-        var amberObj = 0
+        var total = 0; var skin = 0; var whiteOrGrey = 0; var amberObj = 0
 
         var y = y1
         while (y < y2) {
@@ -885,7 +857,6 @@ class NsfwAiScanner(context: Context) {
                 val r = (px shr 16) and 0xFF
                 val g = (px shr 8) and 0xFF
                 val b = px and 0xFF
-
                 val yVal = 0.299f * r + 0.587f * g + 0.114f * b
                 val cb = 128f - 0.168736f * r - 0.331264f * g + 0.5f * b
                 val cr = 128f + 0.5f * r - 0.418688f * g - 0.081312f * b
@@ -893,12 +864,8 @@ class NsfwAiScanner(context: Context) {
                 if (yVal > 198f && abs(cb - 128f) < 12f && abs(cr - 128f) < 12f) {
                     whiteOrGrey++
                 } else {
-                    if (yVal > 38f && cb in 75f..132f && cr in 131f..178f) {
-                        skin++
-                    }
-                    if (r > 135 && (r - b) > 85 && cb < 101f && cr > 152f) {
-                        amberObj++
-                    }
+                    if (yVal > 38f && cb in 75f..132f && cr in 131f..178f) skin++
+                    if (r > 135 && (r - b) > 85 && cb < 101f && cr > 152f) amberObj++
                 }
                 total++
                 x += stepX
@@ -911,13 +878,9 @@ class NsfwAiScanner(context: Context) {
     }
 
     private fun computeIoU(a: Box, b: Box): Float {
-        val ix1 = max(a.x1, b.x1)
-        val iy1 = max(a.y1, b.y1)
-        val ix2 = min(a.x2, b.x2)
-        val iy2 = min(a.y2, b.y2)
-        val iw = (ix2 - ix1).coerceAtLeast(0f)
-        val ih = (iy2 - iy1).coerceAtLeast(0f)
-        val inter = iw * ih
+        val ix1 = max(a.x1, b.x1); val iy1 = max(a.y1, b.y1)
+        val ix2 = min(a.x2, b.x2); val iy2 = min(a.y2, b.y2)
+        val inter = (ix2 - ix1).coerceAtLeast(0f) * (iy2 - iy1).coerceAtLeast(0f)
         if (inter <= 0f) return 0f
         val areaA = (a.x2 - a.x1) * (a.y2 - a.y1)
         val areaB = (b.x2 - b.x1) * (b.y2 - b.y1)
@@ -931,8 +894,7 @@ class NsfwAiScanner(context: Context) {
     }
 
     private fun computeQuickFrameFingerprint(bmp: Bitmap, aiLevel: Int): Long {
-        val w = bmp.width
-        val h = bmp.height
+        val w = bmp.width; val h = bmp.height
         var hash = aiLevel.toLong() * 31L
         for (gy in 1..4) {
             val y = (h * gy) / 5
